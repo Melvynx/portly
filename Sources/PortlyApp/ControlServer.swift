@@ -176,6 +176,7 @@ final class ControlServer {
                     name: body.name,
                     command: body.command,
                     port: body.port,
+                    hostname: body.hostname,
                     directory: body.directory,
                     env: body.env ?? [:],
                     healthURL: body.healthURL,
@@ -184,6 +185,9 @@ final class ControlServer {
                     actions: body.actions ?? [],
                     idleTimeoutSeconds: body.idleTimeoutSeconds
                 )
+                if let error = supervisor.hostnameError(server) {
+                    return (400, try fail(error))
+                }
                 supervisor.addServer(projectID: project.id, server: server)
                 if body.start == true { supervisor.start(serverID: server.id) }
                 return (200, try ok(server))
@@ -323,6 +327,15 @@ final class ControlServer {
                 if let v = body.name { config.name = v }
                 if let v = body.command { config.command = v }
                 if let v = body.port { config.port = v }
+                if let v = body.hostname {
+                    guard !runtime.isTemporaryJob else {
+                        return (400, try fail("Local URLs require a persistent server"))
+                    }
+                    config.hostname = v.isEmpty ? nil : LocalHostname.normalize(v)
+                }
+                if let error = supervisor.hostnameError(config) {
+                    return (400, try fail(error))
+                }
                 if let v = body.directory { config.directory = v }
                 if let v = body.env { config.env = v }
                 if let v = body.healthURL { config.healthURL = v }

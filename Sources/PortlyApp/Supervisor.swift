@@ -35,6 +35,9 @@ final class Supervisor: ObservableObject {
     /// Bumped on any runtime state change so SwiftUI redraws the lists.
     @Published private(set) var revision: Int = 0
 
+    private let localURLs = LocalURLs()
+    private var terminating = false
+    private(set) var reservedHostnames = LocalURLs.reservedNames()
     private let store: ConfigStore
     private(set) var runtimes: [String: ServerRuntime] = [:]
     private let metricsQueue = DispatchQueue(label: "dev.melvynx.portly.process-metrics", qos: .utility)
@@ -56,6 +59,7 @@ final class Supervisor: ObservableObject {
     private init() {
         store = ConfigStore()
         projects = store.config.projects
+        localURLs.onChange = { [weak self] in self?.syncLocalURLs() }
         syncRuntimes()
         store.onExternalChange = { [weak self] config in
             guard let self else { return }
@@ -89,12 +93,41 @@ final class Supervisor: ObservableObject {
             runtime.stop()
             runtimes.removeValue(forKey: id)
         }
+        syncLocalURLs()
+    }
+
+    func hostnameError(_ server: ServerConfig) -> String? {
+        store.config.hostnameError(
+            server.hostname, port: server.port, excluding: server.id, reserved: reservedHostnames
+        )
+    }
+
+    private func syncLocalURLs() {
+        guard !terminating else { return }
+        reservedHostnames = LocalURLs.reservedNames()
+        var routes: LocalURLs.Routes = [:]
+        for runtime in runtimes.values {
+            let server = runtime.config
+            var error = hostnameError(server)
+            if let name = server.hostname, let port = server.port, error == nil,
+               runtime.state == .running, runtime.healthy, runtime.pid != nil {
+                if runtime.launchedPort != port {
+                    error = "Restart the server to use the new port for this local URL."
+                } else {
+                    routes[name] = port
+                    error = localURLs.error(for: name)
+                }
+            }
+            if error != runtime.urlError { runtime.urlError = error }
+        }
+        localURLs.apply(routes)
     }
 
     private func wire(_ runtime: ServerRuntime, temporary: Bool = false) {
         runtime.onStateChange = { [weak self, weak runtime] in
             DispatchQueue.main.async {
                 guard let self else { return }
+                if !temporary, runtime?.config.hostname != nil { self.syncLocalURLs() }
                 self.bump()
                 if temporary, runtime?.isRunning == false {
                     self.scheduleTemporaryCleanup(runtimeID: runtime?.id)
@@ -399,6 +432,8 @@ final class Supervisor: ObservableObject {
 
     /// Blocks briefly on quit so children get a chance to die with us.
     func terminateEverythingSynchronously() {
+        terminating = true
+        localURLs.stop()
         let running = runtimes.values.filter { $0.isRunning }
         guard !running.isEmpty else { return }
         running.forEach { $0.stop() }
@@ -702,7 +737,7 @@ final class Supervisor: ObservableObject {
             pid: found.pid,
             command: found.command,
             user: found.user,
-            ownedByPortly: owned != nil,
+            ownedByPortly: owned != nil || found.pid == localURLs.pid,
             serverID: owned?.id,
             dockerContainerID: container?.id,
             dockerContainerName: container?.name,

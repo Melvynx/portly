@@ -62,6 +62,7 @@ public enum PortlyAPI {
 
     public struct AddServerRequest: Codable {
         public var project: String
+        public var hostname: String?
         public var name: String
         public var command: String
         public var port: Int?
@@ -78,12 +79,14 @@ public enum PortlyAPI {
 
         public init(
             project: String, name: String, command: String, port: Int? = nil,
+            hostname: String? = nil,
             directory: String? = nil, env: [String: String]? = nil,
             healthURL: String? = nil, healthStatus: Int? = nil,
             autoRestart: Bool? = nil, actions: [ServerAction]? = nil,
             idleTimeoutSeconds: Int? = nil, start: Bool? = nil
         ) {
             self.project = project
+            self.hostname = hostname
             self.name = name
             self.command = command
             self.port = port
@@ -143,6 +146,8 @@ public enum PortlyAPI {
 
     public struct UpdateServerRequest: Codable {
         public var server: String
+        /// Omit to preserve the current name. An empty string clears it.
+        public var hostname: String?
         public var name: String?
         public var command: String?
         public var port: Int?

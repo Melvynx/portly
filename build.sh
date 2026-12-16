@@ -70,6 +70,20 @@ if [ "$RELEASE" -eq 1 ]; then
 else
   cp "$BIN_DIR/PortlyApp" "$APP/Contents/MacOS/Portly"
 fi
+# Ship the standard-library HTTP worker with the app. End users need no Go installation.
+echo "==> Building local URL proxy"
+build_proxy() {
+  (cd "$ROOT/cli" && CGO_ENABLED=0 GOOS=darwin GOARCH="$1" go build -trimpath -ldflags="-s -w" -o "$2" ./cmd/portly-proxy)
+}
+PROXY="$APP/Contents/MacOS/portly-proxy"
+if [ "$RELEASE" -eq 1 ]; then
+  build_proxy arm64 "$ARM64_BIN_DIR/portly-proxy"
+  build_proxy amd64 "$X86_64_BIN_DIR/portly-proxy"
+  lipo -create "$ARM64_BIN_DIR/portly-proxy" "$X86_64_BIN_DIR/portly-proxy" -output "$PROXY"
+else
+  build_proxy "$(go env GOARCH)" "$PROXY"
+fi
+
 cp -R "$BIN_DIR/Sparkle.framework" "$APP/Contents/Frameworks/"
 install_name_tool -add_rpath '@executable_path/../Frameworks' "$APP/Contents/MacOS/Portly"
 
@@ -150,6 +164,7 @@ if [ "$RELEASE" -eq 1 ]; then
   echo "==> Signing for Developer ID distribution"
   codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
     "$APP/Contents/Resources/portly-cli"
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$PROXY"
   codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
   codesign --verify --strict --verbose=2 "$APP/Contents/Resources/portly-cli"
   codesign --verify --deep --strict --verbose=2 "$APP"

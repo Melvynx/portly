@@ -65,7 +65,9 @@ extension ServerStatus {
         }
         let timeout = timeoutSeconds.map { " timeout:\(TemporaryTimeout.display($0))" } ?? ""
         let exitCode = lastExitCode.map { " exit:\($0)" } ?? ""
-        return "  \(stateGlyph) \(name)\(port)  \(outcome)\(duration)\(timeout)\(exitCode)\(cpu)\(memory)\(resident)\(processes)\(restarts)\(idleSummary)"
+        let address = hostname.flatMap { _ in url }.map { " \($0)" } ?? ""
+        let issue = urlError.map { " [\($0)]" } ?? ""
+        return "  \(stateGlyph) \(name)\(port)\(address)\(issue)  \(outcome)\(duration)\(timeout)\(exitCode)\(cpu)\(memory)\(resident)\(processes)\(restarts)\(idleSummary)"
     }
 
     var idleSummary: String {
@@ -100,7 +102,8 @@ private func compactLine(_ item: NamedServerStatus, nameWidth: Int) -> String {
 
     switch server.state {
     case .running:
-        return "\(server.stateGlyph) \(name)  \(port)"
+        let issue = server.urlError.map { " — \($0)" } ?? ""
+        return "\(server.stateGlyph) \(name)  \(port)\(issue)"
     case .starting, .restarting:
         return "\(server.stateGlyph) \(name)  \(port)  \(server.state.rawValue)"
     case .unhealthy, .failed:
@@ -676,6 +679,9 @@ struct AddServer: ParsableCommand {
     @Option(name: .long, help: "Port the server listens on.")
     var port: Int?
 
+    @Option(name: .long, help: "Optional local HTTP name, e.g. studio.local (requires --port).")
+    var hostname: String?
+
     @Option(name: .long, help: "Working directory, relative to the project folder or absolute.")
     var directory: String?
 
@@ -709,7 +715,7 @@ struct AddServer: ParsableCommand {
         }
         let parsedActions = parseServerActions(actions)
         let body = PortlyAPI.AddServerRequest(
-            project: project, name: name, command: command, port: port,
+            project: project, name: name, command: command, port: port, hostname: hostname,
             directory: directory, env: parsedEnv.isEmpty ? nil : parsedEnv,
             healthURL: healthUrl, healthStatus: nil,
             autoRestart: autoRestart, actions: parsedActions.isEmpty ? nil : parsedActions,
@@ -738,6 +744,10 @@ struct UpdateServer: ParsableCommand {
     @Option(name: .long) var port: Int?
     @Option(name: .long) var directory: String?
     @Option(name: .long) var healthUrl: String?
+    @Option(name: .long, help: "Set or change the local HTTP name, e.g. studio.local.")
+    var hostname: String?
+    @Flag(name: .long, help: "Remove the local HTTP name.")
+    var clearHostname = false
 
     @Option(name: .customLong("action"), parsing: .upToNextOption, help: "Replace maintenance actions with NAME=COMMAND values.")
     var actions: [String] = []
@@ -754,7 +764,11 @@ struct UpdateServer: ParsableCommand {
         guard actions.isEmpty || !clearActions else {
             fail("Pass --action values or --clear-actions, not both")
         }
+        guard hostname == nil || !clearHostname else {
+            fail("Choose either --hostname or --clear-hostname")
+        }
         var body = PortlyAPI.UpdateServerRequest(server: server)
+        body.hostname = clearHostname ? "" : hostname
         body.name = name
         body.command = command
         body.port = port

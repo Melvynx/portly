@@ -219,6 +219,7 @@ struct ServerForm: View {
     @State private var name = ""
     @State private var command = ""
     @State private var portText = ""
+    @State private var hostname = ""
     @State private var directory = ""
     @State private var healthURL = ""
     @State private var autoRestart = true
@@ -240,6 +241,9 @@ struct ServerForm: View {
             Form {
                 if showsAutomaticSetup {
                     automaticSetup
+                    if selectedSuggestionID != nil {
+                        Section { hostnameField }
+                    }
                 } else {
                     manualSetup
                 }
@@ -326,6 +330,7 @@ struct ServerForm: View {
                 .help("Runs through a login shell, so pnpm, nvm and mise all work")
             TextField("Port", text: $portText)
                 .multilineTextAlignment(.trailing)
+            hostnameField
         } header: {
             Text(server == nil ? "Manual setup" : projectName)
         } footer: {
@@ -392,11 +397,34 @@ struct ServerForm: View {
         }
     }
 
+    @ViewBuilder
+    private var hostnameField: some View {
+        TextField("Local hostname", text: $hostname, prompt: Text("studio.local"))
+            .multilineTextAlignment(.trailing)
+            .help("Optional. Portly publishes this address on this Mac while the server is healthy.")
+        if let error = hostnameError {
+            Text(error).font(.caption).foregroundStyle(.red)
+        }
+    }
+
+    private var localName: String? {
+        let name = LocalHostname.normalize(hostname)
+        return name.isEmpty ? nil : name
+    }
+
+    private var hostnameError: String? {
+        supervisor.settings.hostnameError(
+            localName, port: Int(portText.trimmingCharacters(in: .whitespaces)),
+            excluding: server?.id, reserved: supervisor.reservedHostnames
+        )
+    }
+
     private var showsAutomaticSetup: Bool {
         server == nil && setupMode == .automatic
     }
 
     private var canSave: Bool {
+        guard hostnameError == nil else { return false }
         let hasRequiredFields = !name.trimmingCharacters(in: .whitespaces).isEmpty
             && !command.trimmingCharacters(in: .whitespaces).isEmpty
         if showsAutomaticSetup { return selectedSuggestionID != nil && hasRequiredFields && parsedActions != nil }
@@ -405,7 +433,8 @@ struct ServerForm: View {
 
     private var portHelpText: String {
         if let port = Int(portText.trimmingCharacters(in: .whitespaces)) {
-            return "Portly will open http://localhost:\(port) and use this port for health checks."
+            let address = localName ?? "localhost:\(port)"
+            return "Portly opens http://\(address) and checks the server on port \(port)."
         }
         return "Leave the port empty only when this command does not start a local server."
     }
@@ -449,6 +478,7 @@ struct ServerForm: View {
         name = server.name
         command = server.command
         portText = server.port.map(String.init) ?? ""
+        hostname = server.hostname ?? ""
         directory = server.directory ?? ""
         healthURL = server.healthURL ?? ""
         autoRestart = server.autoRestart
@@ -525,6 +555,7 @@ struct ServerForm: View {
             name: name.trimmingCharacters(in: .whitespaces),
             command: command.trimmingCharacters(in: .whitespaces),
             port: Int(portText.trimmingCharacters(in: .whitespaces)),
+            hostname: localName,
             directory: directory.isEmpty ? nil : directory,
             env: env,
             healthURL: healthURL.isEmpty ? nil : healthURL,

@@ -16,6 +16,9 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
     @Published private(set) var restartCount: Int = 0
     @Published private(set) var lastExitCode: Int32?
     @Published private(set) var lastError: String?
+    @Published var urlError: String?
+    /// Changing a configured port does not move a running process.
+    private(set) var launchedPort: Int?
     @Published private(set) var processMetrics: ProcessMetrics?
     @Published private(set) var temporaryTimeoutSeconds: Int?
     @Published private(set) var temporaryDeadline: Date?
@@ -88,9 +91,10 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
         return URL(fileURLWithPath: expand(projectRoot)).appendingPathComponent(dir).path
     }
 
+    // Open and Copy stay useful when a different service owns port 80.
     var url: String? {
-        guard let port = config.port else { return nil }
-        return "http://localhost:\(port)"
+        if urlError != nil, let port = config.port { return "http://localhost:\(port)" }
+        return config.url
     }
 
     var status: ServerStatus {
@@ -109,7 +113,9 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
             lastExitCode: lastExitCode,
             lastError: lastError,
             healthy: healthy,
-            url: url,
+            url: config.url,
+            hostname: config.hostname,
+            urlError: urlError,
             cpuPercent: processMetrics?.cpuPercent,
             memoryBytes: processMetrics?.memoryBytes,
             residentMemoryBytes: processMetrics?.residentMemoryBytes,
@@ -377,6 +383,7 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
             guard let self else { return }
             let view = self.terminalView()
             view.feed(text: "\u{1B}[2m[portly] \(self.config.command)\u{1B}[0m\r\n")
+            self.launchedPort = self.config.port
             proc.startProcess(
                 executable: "/bin/zsh",
                 args: ["-l", "-c", self.config.command],
@@ -535,7 +542,10 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
             idle.recordProbe(at: Date(), interval: healthTimer?.timeInterval ?? 1)
         }
         HealthChecker.check(server: config) { [weak self] ok in
-            DispatchQueue.main.async { self?.handleHealthResult(ok) }
+            DispatchQueue.main.async {
+                guard let self, self.process === proc, !self.manualStop else { return }
+                self.handleHealthResult(ok)
+            }
         }
     }
 

@@ -4,7 +4,7 @@ Portly is a native macOS supervisor for local development servers. It keeps each
 
 Use persistent projects for long-lived, reusable services. Use top-level **Temporary** jobs for builds, tests, one-off previews, demos, generated artifacts, and short tasks; they run in the background with a deadline, expose their logs and exit code, and are never restored on the next launch.
 
-Portly requires macOS 14 or newer and Swift 6.
+Portly runs on macOS 14 or newer. Building the app bundle from source requires Swift 6 and Go 1.22 or newer for the bundled HTTP proxy.
 
 ## Smart resource dashboard
 
@@ -118,6 +118,28 @@ portly stop --project codelynx --json
 
 Other commands are `temp` (`temporary`, `run-temp`), `wait`, `action`, `memory-limit` (`ram-limit`), `start`, `stop`, `restart`, `take-over` (`adopt`), `update-server`, `remove`, `port`, `kill-port`, `open`, `quit`, `forever`, and `config`. `temp` returns a job ID immediately; `wait` blocks for that ID and exits with the job's real exit code (`124` for timeout). `action` runs a configured maintenance command beside a server without restarting it. `memory-limit` shows or changes the global default and project overrides; it is off by default. `idle-timeout` (`idle`) stops a server that has printed nothing and stayed under 5% CPU for the configured duration; output that only answers Portly's own health checks does not count. It is off by default, servers inherit the global value, and `--server <project/server> off` exempts quiet workloads such as databases. An idle stop is a normal stop, so Portly does not restart the server. `take-over` stops an external listener on the configured port and relaunches the server under Portly. `forever` manages the per-user macOS LaunchAgent. Run `portly <command> --help` for exact flags. `quit` stops every managed server because the app is the supervisor.
 
+## Local URLs on macOS
+
+Give any persistent HTTP server a name such as `http://studio.local` in **Edit → Local hostname** or with the CLI.
+
+```bash
+portly add-server --project example --name web --command 'pnpm dev' --port 5173 --hostname studio.local --start
+portly update-server example/web --hostname preview.local
+portly status --details
+curl -i http://preview.local/
+portly update-server example/web --clear-hostname
+```
+
+Use one DNS label of up to 63 letters, digits or internal hyphens followed by `.local`. Names are case-insensitive and unique across projects, including stopped servers. Portly reserves the Mac’s own name and aliases from `/etc/hosts`. The upstream needs a valid port other than 80 or the control API port.
+
+- Hostname changes take effect live. Restart the server after changing its listening port. The original port and health checks remain independent of the proxy.
+- Portly publishes Bonjour A and AAAA records on this Mac only while the server is running and healthy. A stop, failed health check or removal withdraws the name and its route. The last removal releases port 80.
+- The bundled Go HTTP reverse proxy accepts only loopback connections, routes by hostname, forwards to IPv4 or IPv6 localhost, and sets `Host: localhost:<port>` for tools such as Vite. It supports streaming and WebSocket upgrades for HMR. The app sends route changes through a private pipe. No separate proxy installation, admin endpoint, sudo or hosts-file edits are needed.
+- If port 80 is busy, Portly leaves its owner alone and retries every five seconds. Check `portly port 80 --json`. The underlying server remains available on its own port. Unknown hosts get HTTP 404.
+- `portly status --json` reports the configured `hostname`, the preferred `url` even when stopped, and `urlError` for proxy or Bonjour failures. Check `state`, `healthy` and the actual URL before relying on it. Open and Copy fall back to localhost during a conflict.
+
+The control API accepts `"hostname": "studio.local"` on `POST /servers/add` and `POST /servers/update`. On update, omit the field to keep the name or send `"hostname": ""` to clear it. Temporary jobs and the headless Linux CLI do not publish local URLs.
+
 ## Configuration
 
 Portly stores its source of truth in `~/.config/portly/config.json` and watches the file for external changes. Server logs live in `~/.config/portly/logs/`.
@@ -145,6 +167,7 @@ Temporary jobs are intentionally absent from `config.json`. They exist only in t
           "name": "web",
           "command": "pnpm dev",
           "port": 5173,
+          "hostname": "studio.local",
           "directory": null,
           "env": {},
           "healthURL": null,

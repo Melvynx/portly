@@ -69,6 +69,7 @@ enum SidebarSearch {
         if contains(server.name, needle) || contains(server.command, needle) {
             return true
         }
+        if let hostname = server.hostname, contains(hostname, needle) { return true }
         guard let port = server.port else { return false }
         return String(port).contains(needle) || contains("localhost:\(port)", needle)
     }

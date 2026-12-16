@@ -14,8 +14,14 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cli/go.mod
+          cache-dependency-path: cli/go.sum
+      - run: swift test
+      - run: cd cli && go test ./cmd/portly-proxy
       - name: Build Portly
-        run: swift build -c release
+        run: ./build.sh --no-install
 
   linux-cli:
     name: Build Linux CLI

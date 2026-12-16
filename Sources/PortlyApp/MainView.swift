@@ -538,7 +538,8 @@ private struct ServerRow: View {
                     .lineLimit(1)
                 HStack(spacing: 4) {
                     if let port = runtime.config.port {
-                        Text("localhost:\(String(port))")
+                        Text(runtime.config.hostname ?? "localhost:\(port)")
+                            .lineLimit(1)
                     }
                     if let job = runtime.temporaryJobStatus {
                         Text(jobLabel(job))

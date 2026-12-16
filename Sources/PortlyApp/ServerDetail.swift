@@ -230,6 +230,12 @@ struct ServerDetail: View {
                 }
             }
 
+            if let error = runtime.urlError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
             if let metrics = runtime.processMetrics, showsResources {
                 HStack(spacing: 18) {
                     compactResource(

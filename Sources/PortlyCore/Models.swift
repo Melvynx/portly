@@ -21,6 +21,8 @@ public struct ServerConfig: Codable, Identifiable, Hashable {
     public var command: String
     /// Port the server is expected to listen on. Drives the TCP health check.
     public var port: Int?
+    /// Optional Bonjour name for this HTTP server, e.g. "studio.local".
+    public var hostname: String?
     /// Working directory. Relative paths resolve against the project root.
     public var directory: String?
     public var env: [String: String]
@@ -42,6 +44,7 @@ public struct ServerConfig: Codable, Identifiable, Hashable {
         name: String,
         command: String,
         port: Int? = nil,
+        hostname: String? = nil,
         directory: String? = nil,
         env: [String: String] = [:],
         healthURL: String? = nil,
@@ -54,6 +57,7 @@ public struct ServerConfig: Codable, Identifiable, Hashable {
         self.name = name
         self.command = command
         self.port = port
+        self.hostname = hostname.map(LocalHostname.normalize)
         self.directory = directory
         self.env = env
         self.healthURL = healthURL
@@ -76,6 +80,7 @@ public struct ServerConfig: Codable, Identifiable, Hashable {
         name = try c.decode(String.self, forKey: .name)
         command = try c.decode(String.self, forKey: .command)
         port = try c.decodeIfPresent(Int.self, forKey: .port)
+        hostname = try c.decodeIfPresent(String.self, forKey: .hostname).map(LocalHostname.normalize)
         directory = try c.decodeIfPresent(String.self, forKey: .directory)
         env = try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
         healthURL = try c.decodeIfPresent(String.self, forKey: .healthURL)
@@ -436,6 +441,9 @@ public struct ServerStatus: Codable, Identifiable, Hashable {
     public var lastError: String?
     public var healthy: Bool
     public var url: String?
+    public var hostname: String?
+    /// A local URL can be unavailable while its underlying server is healthy.
+    public var urlError: String?
     public var cpuPercent: Double?
     /// Total physical footprint, including compressed and swapped owned pages.
     public var memoryBytes: UInt64?
@@ -459,6 +467,7 @@ public struct ServerStatus: Codable, Identifiable, Hashable {
         command: String, port: Int?, directory: String, state: ServerState,
         pid: Int32?, startedAt: Date?, restartCount: Int, lastExitCode: Int32?,
         lastError: String?, healthy: Bool, url: String?,
+        hostname: String? = nil, urlError: String? = nil,
         cpuPercent: Double? = nil, memoryBytes: UInt64? = nil,
         residentMemoryBytes: UInt64? = nil, processCount: Int? = nil,
         temporary: Bool? = nil, timeoutSeconds: Int? = nil,
@@ -480,6 +489,8 @@ public struct ServerStatus: Codable, Identifiable, Hashable {
         self.lastError = lastError
         self.healthy = healthy
         self.url = url
+        self.hostname = hostname
+        self.urlError = urlError
         self.cpuPercent = cpuPercent
         self.memoryBytes = memoryBytes
         self.residentMemoryBytes = residentMemoryBytes

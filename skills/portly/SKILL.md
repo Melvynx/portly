@@ -84,9 +84,17 @@ Register projects with `portly add-project --name <name> --path <absolute-path> 
 
 Portly injects `PORT`, `PORTLY=1`, and `PORTLY_SERVER`. The configured port drives health checks; a process that does not listen there will not become healthy.
 
+## Local URLs on macOS
+
+For a persistent HTTP server, pass `--hostname studio.local` with `--port <port>` to `add-server`. Change a running server with `portly update-server <project/server> --hostname studio.local` or remove the URL with `portly update-server <project/server> --clear-hostname`. A hostname-only change needs no restart.
+
+Use a unique single label followed by `.local`. Portly manages Bonjour on this Mac and a private reverse proxy on port 80 while the server is running and healthy. Leave `/etc/hosts` alone and do not add proxy or DNS servers. Temporary jobs and Linux do not support this option.
+
+Check `portly status --details` or the server’s `hostname`, `url`, `urlError`, `state` and `healthy` in `portly status --json`. The URL is shown even when stopped. Verify the actual route with `curl -i http://studio.local/`. For port conflicts, inspect `portly port 80 --json`. Portly retries automatically and the original localhost port stays usable. Never take over port 80 just to enable a hostname.
+
 ## Operate and diagnose
 
-Use `start`, `stop`, or `restart` with a server, or `--project <project>`. `portly stop --all --json` stops everything. Use `update-server` to change fields, then restart a running server.
+Use `start`, `stop`, or `restart` with a server, or `--project <project>`. `portly stop --all --json` stops everything. Restart a running server after changing the command, port, directory or environment with `update-server`.
 
 For repeatable maintenance that must not restart the managed server, configure an action and run it as a supervised temporary job:
 
