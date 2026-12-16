@@ -230,11 +230,19 @@ if [ "$INSTALL" -eq 1 ]; then
     if command -v portly >/dev/null 2>&1; then
       portly quit >/dev/null 2>&1 || true
     fi
-    osascript -e 'quit app "Portly"' >/dev/null 2>&1 || true
-    for _ in {1..20}; do
+    for _ in {1..40}; do
       pgrep -x Portly >/dev/null 2>&1 || break
       sleep 0.25
     done
+    # AppleScript `quit app` relaunches an app that already exited, so only
+    # fall back to it while Portly is still running.
+    if pgrep -x Portly >/dev/null 2>&1; then
+      osascript -e 'if application "Portly" is running then tell application "Portly" to quit' >/dev/null 2>&1 || true
+      for _ in {1..20}; do
+        pgrep -x Portly >/dev/null 2>&1 || break
+        sleep 0.25
+      done
+    fi
     if pgrep -x Portly >/dev/null 2>&1; then
       echo "    Portly did not quit; close its open sheet and run the installer again" >&2
       exit 1
