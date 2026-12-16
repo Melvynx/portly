@@ -97,7 +97,7 @@ struct ResourceDashboard: View {
     }
 
     private var externalProcesses: [ExternalProcessSnapshot] {
-        Array(supervisor.externalProcesses.prefix(20))
+        Array(supervisor.resources.externalProcesses.prefix(20))
     }
 
     private var diagnostics: [MemoryDiagnostic] {
@@ -110,7 +110,7 @@ struct ResourceDashboard: View {
                     metrics: $0.metrics
                 )
             },
-            projectHistory: supervisor.projectResourceHistory,
+            projectHistory: supervisor.resources.projectHistory,
             externalProcesses: externalProcesses,
             physicalMemoryBytes: physicalMemoryBytes
         )
@@ -142,6 +142,8 @@ struct ResourceDashboard: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle("Resources")
+        .onAppear { supervisor.dashboardVisible = true }
+        .onDisappear { supervisor.dashboardVisible = false }
         .confirmationDialog(
             externalStopTitle,
             isPresented: Binding(
@@ -558,7 +560,7 @@ struct ResourceDashboard: View {
             title: "Managed memory history",
             subtitle: "All managed projects · five-minute window"
         ) {
-            if supervisor.resourceHistory.count < 2 {
+            if supervisor.resources.history.count < 2 {
                 VStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
@@ -574,7 +576,7 @@ struct ResourceDashboard: View {
                         legend("Resident", color: .blue)
                     }
 
-                    Chart(supervisor.resourceHistory) { point in
+                    Chart(supervisor.resources.history) { point in
                         AreaMark(
                             x: .value("Time", point.timestamp),
                             y: .value("Footprint", gibibytes(point.footprintBytes))
@@ -631,7 +633,7 @@ struct ResourceDashboard: View {
     }
 
     private var projectHistory: some View {
-        let history = supervisor.projectResourceHistory
+        let history = supervisor.resources.projectHistory
         let activeProjects = projectRows
         let styles = DashboardProjectChartStyleScale.make(
             history: history,

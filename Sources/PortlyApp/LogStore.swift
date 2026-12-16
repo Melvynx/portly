@@ -5,7 +5,7 @@ import PortlyCore
 /// rotating file on disk. The terminal keeps its own styled scrollback, so this
 /// side deliberately strips ANSI so `portly logs` output is readable by an agent.
 final class LogStore {
-    private let serverID: String
+    private let fileURL: URL
     private var maxLines: Int
     private var maxBytes: Int
     private let queue: DispatchQueue
@@ -13,19 +13,20 @@ final class LogStore {
     /// diagnosis. Set once, right after init.
     var onLine: ((String) -> Void)?
 
+    /// Ring buffer: once full, `oldest` is the slot of the oldest entry and
+    /// a new entry overwrites it, so appending stays O(1).
     private var entries: [LogEntry] = []
+    private var oldest = 0
     /// Sequence number of the newest entry. Never reset by `clear()`, so a
     /// follower's cursor stays valid.
     private var lastSeq = 0
-    /// Kept as scalars, not Characters: Swift folds "\r\n" into a single
-    /// grapheme cluster, so a Character-level search for "\n" never matches a
-    /// PTY line ending.
-    private var partial: [Unicode.Scalar] = []
+    // Split on LF bytes: Swift treats CRLF as a single Character.
+    private var partial: [UInt8] = []
     private var handle: FileHandle?
     private var bytesWritten: Int = 0
 
-    init(serverID: String, maxLines: Int, maxMB: Int) {
-        self.serverID = serverID
+    init(serverID: String, maxLines: Int, maxMB: Int, fileURL: URL? = nil) {
+        self.fileURL = fileURL ?? PortlyPaths.logFile(forServer: serverID)
         self.maxLines = max(100, maxLines)
         self.maxBytes = max(1, maxMB) * 1_000_000
         self.queue = DispatchQueue(label: "dev.portly.log.\(serverID)")
@@ -48,67 +49,105 @@ final class LogStore {
     }
 
     private func ingest(_ chunk: String) {
-        partial.append(contentsOf: chunk.unicodeScalars)
+        let previousCount = partial.count
+        partial.append(contentsOf: chunk.utf8)
         var cut = 0
-        for (index, scalar) in partial.enumerated() where scalar == "\n" {
-            // A PTY ends lines with CRLF; that trailing CR is a line ending, not
-            // a carriage return that should wipe the line.
+        var batch = Data()
+        // One clock read and one ISO stamp per PTY read, shared by its lines.
+        let now = Date()
+        let stamp = LogFilter.fileStamp(now) + " "
+        for index in previousCount..<partial.count where partial[index] == 10 {
             var end = index
-            if end > cut, partial[end - 1] == "\r" { end -= 1 }
-            emitScalars(partial[cut..<end])
+            if end > cut, partial[end - 1] == 13 { end -= 1 }
+            emit(partial[cut..<end], at: now, stamp: stamp, batch: &batch)
             cut = index + 1
         }
         if cut > 0 { partial.removeFirst(cut) }
-        // A progress bar that only ever emits carriage returns would grow forever.
-        if partial.count > 8000 {
-            emitScalars(partial[...])
+        // Preserve the scalar limit for progress bars and non-ASCII lines.
+        if partial.count > 8000, String(decoding: partial, as: UTF8.self).unicodeScalars.count > 8000 {
+            emit(partial[...], at: now, stamp: stamp, batch: &batch)
             partial.removeAll()
         }
+        flush(&batch)
     }
 
-    private func emitScalars(_ scalars: ArraySlice<Unicode.Scalar>) {
-        emit(LogStore.sanitize(String(String.UnicodeScalarView(scalars))))
-    }
-
-    private func emit(_ line: String) {
+    private func emit(_ bytes: ArraySlice<UInt8>, at time: Date, stamp: String, batch: inout Data) {
+        let raw = String(decoding: bytes, as: UTF8.self)
+        let line = bytes.contains { $0 < 32 } ? LogStore.sanitize(raw) : raw
         lastSeq += 1
-        let entry = LogEntry(seq: lastSeq, time: Date(), text: line)
-        entries.append(entry)
-        trimToLimit()
-        writeToFile(entry)
+        let entry = LogEntry(seq: lastSeq, time: time, text: line)
+        if entries.count < maxLines {
+            entries.append(entry)
+        } else {
+            entries[oldest] = entry
+            oldest = (oldest + 1) % maxLines
+        }
         onLine?(line)
-    }
 
-    private func trimToLimit() {
-        if entries.count > maxLines { entries.removeFirst(entries.count - maxLines) }
+        guard handle != nil else { return }
+        batch.append(contentsOf: stamp.utf8)
+        batch.append(contentsOf: line.utf8)
+        batch.append(10)
+        // Rotate after exactly the line that crossed the limit, even if a
+        // single PTY read spans several files.
+        if bytesWritten + batch.count > maxBytes {
+            flush(&batch)
+            rotate()
+        }
     }
 
     // MARK: - Read
 
     func tail(_ count: Int) -> [String] {
-        queue.sync {
-            let n = min(max(1, count), entries.count)
-            return entries.suffix(n).map(\.text)
-        }
+        queue.sync { orderedTail(count) }.map(\.text)
     }
 
-    /// Filtered entries plus the cursor to pass as `after` next time.
+    /// Filtered entries plus the cursor to pass as `after` next time. Only
+    /// the snapshot is taken on the log queue; filtering runs on the caller,
+    /// so a grep over a full buffer never delays ingestion.
     func query(_ query: LogQuery) -> (entries: [LogEntry], nextSeq: Int) {
-        queue.sync { LogFilter.apply(entries, query: query) }
+        let snapshot = queue.sync { () -> [LogEntry] in
+            // Sequence numbers are contiguous in the buffer, so a follower
+            // only copies what it has not read, plus the entry at its cursor
+            // that keeps `nextSeq` right when nothing is new. `since` filters
+            // by time, so it keeps the whole buffer.
+            let firstSeq = lastSeq - entries.count + 1
+            if query.since == nil, let after = query.after, after >= firstSeq, after <= lastSeq {
+                return orderedTail(lastSeq - after + 1)
+            }
+            return orderedTail(entries.count)
+        }
+        return LogFilter.apply(snapshot, query: query)
+    }
+
+    /// The newest `count` entries (at least one), oldest first. Runs on `queue`.
+    private func orderedTail(_ count: Int) -> [LogEntry] {
+        guard !entries.isEmpty else { return [] }
+        let n = min(max(1, count), entries.count)
+        let start = (oldest + entries.count - n) % entries.count
+        let end = min(start + n, entries.count)
+        var result = Array(entries[start..<end])
+        result.append(contentsOf: entries.prefix(n - result.count))
+        return result
     }
 
     func clear() {
         queue.async {
             self.entries.removeAll()
+            self.oldest = 0
             self.partial.removeAll()
         }
     }
 
     func updateLimits(maxLines: Int, maxMB: Int) {
         queue.async {
-            self.maxLines = max(100, maxLines)
+            let limit = max(100, maxLines)
+            if limit != self.maxLines {
+                self.entries = self.orderedTail(limit)
+                self.oldest = 0
+                self.maxLines = limit
+            }
             self.maxBytes = max(1, maxMB) * 1_000_000
-            self.trimToLimit()
             if self.bytesWritten > self.maxBytes { self.rotate() }
         }
     }
@@ -116,8 +155,8 @@ final class LogStore {
     // MARK: - File
 
     private func openFile() {
-        PortlyPaths.ensureDirectories()
-        let url = PortlyPaths.logFile(forServer: serverID)
+        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let url = fileURL
         let fm = FileManager.default
         if !fm.fileExists(atPath: url.path) {
             fm.createFile(atPath: url.path, contents: nil)
@@ -127,18 +166,17 @@ final class LogStore {
         _ = try? handle?.seekToEnd()
     }
 
-    private func writeToFile(_ entry: LogEntry) {
-        guard let handle else { return }
-        guard let data = LogFilter.fileLine(entry.text, at: entry.time).data(using: .utf8) else { return }
-        try? handle.write(contentsOf: data)
-        bytesWritten += data.count
-        if bytesWritten > maxBytes { rotate() }
+    private func flush(_ batch: inout Data) {
+        guard !batch.isEmpty else { return }
+        try? handle?.write(contentsOf: batch)
+        bytesWritten += batch.count
+        batch.removeAll(keepingCapacity: true)
     }
 
     private func rotate() {
         try? handle?.close()
         handle = nil
-        let url = PortlyPaths.logFile(forServer: serverID)
+        let url = fileURL
         let previous = url.deletingPathExtension().appendingPathExtension("1.log")
         try? FileManager.default.removeItem(at: previous)
         try? FileManager.default.moveItem(at: url, to: previous)
@@ -153,7 +191,7 @@ final class LogStore {
             try? self.handle?.close()
             self.handle = nil
             self.bytesWritten = 0
-            let url = PortlyPaths.logFile(forServer: self.serverID)
+            let url = self.fileURL
             try? FileManager.default.removeItem(at: url)
             try? FileManager.default.removeItem(at: url.deletingPathExtension().appendingPathExtension("1.log"))
         }
@@ -201,7 +239,7 @@ final class LogStore {
     /// Reloads the newest lines of the log files, so `portly logs` keeps its
     /// history across an app relaunch. Runs on `queue`.
     private func loadHistory() {
-        let url = PortlyPaths.logFile(forServer: serverID)
+        let url = fileURL
         var loaded = LogStore.readTail(of: url, maxLines: maxLines)
         if loaded.count < maxLines {
             let previous = url.deletingPathExtension().appendingPathExtension("1.log")
@@ -209,14 +247,17 @@ final class LogStore {
         }
         guard !loaded.isEmpty else { return }
         // Output that raced in before the reload keeps its order after history.
-        let live = entries
+        let live = orderedTail(entries.count)
+        let all = loaded + live.map { ($0.time, $0.text) }
+        let merged = all.suffix(maxLines)
+        lastSeq = all.count - merged.count
         entries = []
-        lastSeq = 0
-        for item in loaded + live.map({ ($0.time, $0.text) }) {
+        entries.reserveCapacity(merged.count)
+        for item in merged {
             lastSeq += 1
             entries.append(LogEntry(seq: lastSeq, time: item.0, text: item.1))
         }
-        trimToLimit()
+        oldest = 0
     }
 
     /// Up to `maxLines` trailing lines of a log file with their timestamps.

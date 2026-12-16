@@ -15,7 +15,7 @@ enum ReadinessRoutes {
 
     /// Called on the API queue.
     static func respond(to request: HTTPRequest, on connection: NWConnection, supervisor: Supervisor, port: Int) {
-        let reply: (Int, Data) -> Void = { status, body in send(status, body, on: connection) }
+        let reply: (Int, Payload) -> Void = { status, payload in send(status, payload, on: connection) }
         if let rejection = ControlRequestGuard.validate(
             method: request.method, headers: request.headers, bodyLength: request.body.count, port: port
         ) {
@@ -31,7 +31,7 @@ enum ReadinessRoutes {
         }
     }
 
-    private static func wait(_ request: HTTPRequest, supervisor: Supervisor, reply: @escaping (Int, Data) -> Void) {
+    private static func wait(_ request: HTTPRequest, supervisor: Supervisor, reply: @escaping (Int, Payload) -> Void) {
         let query = request.query["server"] ?? ""
         guard !query.isEmpty else { return reply(400, failure("Missing ?server=")) }
         guard let timeout = timeoutSeconds(request.query["timeout"].flatMap { Int($0) }) else {
@@ -47,7 +47,7 @@ enum ReadinessRoutes {
         }
     }
 
-    private static func ensure(_ request: HTTPRequest, supervisor: Supervisor, reply: @escaping (Int, Data) -> Void) {
+    private static func ensure(_ request: HTTPRequest, supervisor: Supervisor, reply: @escaping (Int, Payload) -> Void) {
         let body: PortlyAPI.EnsureRequest
         do {
             body = try request.decode()
@@ -88,15 +88,33 @@ enum ReadinessRoutes {
 
     // MARK: - Encoding
 
-    private static func success(_ value: PortlyAPI.ReadinessResponse) -> Data {
-        (try? PortlyAPI.encoder().encode(PortlyAPI.Envelope(ok: true, data: value))) ?? Data()
+    /// A reply built on main from value types; encoded off main by `send`.
+    enum Payload {
+        case success(PortlyAPI.ReadinessResponse)
+        case failure(String)
+
+        func encoded() -> Data {
+            let encoder = ControlServer.responseEncoder()
+            switch self {
+            case .success(let value):
+                return (try? encoder.encode(PortlyAPI.Envelope(ok: true, data: value))) ?? Data()
+            case .failure(let message):
+                return (try? encoder.encode(PortlyAPI.Envelope<PortlyAPI.Empty>(ok: false, data: nil, error: message))) ?? Data()
+            }
+        }
     }
 
-    private static func failure(_ message: String) -> Data {
-        (try? PortlyAPI.encoder().encode(PortlyAPI.Envelope<PortlyAPI.Empty>(ok: false, data: nil, error: message))) ?? Data()
+    private static func success(_ value: PortlyAPI.ReadinessResponse) -> Payload { .success(value) }
+
+    private static func failure(_ message: String) -> Payload { .failure(message) }
+
+    private static func send(_ status: Int, _ payload: Payload, on connection: NWConnection) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            write(status, payload.encoded(), on: connection)
+        }
     }
 
-    private static func send(_ status: Int, _ body: Data, on connection: NWConnection) {
+    private static func write(_ status: Int, _ body: Data, on connection: NWConnection) {
         var head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Error")\r\n"
         head += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(head.utf8)

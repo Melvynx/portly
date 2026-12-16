@@ -853,7 +853,7 @@ func writeFail(w http.ResponseWriter, status int, message string) {
 }
 
 func writeEnvelope(w http.ResponseWriter, status int, env envelope) {
-	body, err := encodeJSON(env)
+	body, err := json.Marshal(env)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

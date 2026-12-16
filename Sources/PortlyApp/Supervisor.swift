@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Observation
 import PortlyCore
 
 struct ResourceHistoryPoint: Identifiable, Equatable {
@@ -21,15 +22,22 @@ struct ProjectResourceHistoryPoint: Identifiable, Equatable {
     let residentBytes: UInt64
 }
 
+/// Only views that read these samples need to refresh every two seconds.
+@Observable
+final class ResourceSamples {
+    fileprivate(set) var history: [ResourceHistoryPoint] = []
+    fileprivate(set) var projectHistory: [ProjectResourceHistoryPoint] = []
+    fileprivate(set) var externalProcesses: [ExternalProcessSnapshot] = []
+}
+
 /// Owns the config and one `ServerRuntime` per configured server. Single source
 /// of truth for the UI, the control API and the config file.
 final class Supervisor: ObservableObject {
     static let shared = Supervisor()
 
     @Published private(set) var projects: [Project] = []
-    @Published private(set) var resourceHistory: [ResourceHistoryPoint] = []
-    @Published private(set) var projectResourceHistory: [ProjectResourceHistoryPoint] = []
-    @Published private(set) var externalProcesses: [ExternalProcessSnapshot] = []
+    let resources = ResourceSamples()
+    var dashboardVisible = false
     @Published private(set) var temporaryRuntimeIDs: [String] = []
     @Published private(set) var memoryLimitRestarts: [String: MemoryLimitRestartEvent] = [:]
     /// Bumped on any runtime state change so SwiftUI redraws the lists.
@@ -187,20 +195,19 @@ final class Supervisor: ObservableObject {
         let targets = runtimes.compactMapValues { runtime in
             runtime.isRunning ? runtime.pid : nil
         }
-        for runtime in runtimes.values where !runtime.isRunning {
-            runtime.updateProcessMetrics(nil)
-        }
-
         metricsSampleInFlight = true
         metricsSampleSequence &+= 1
-        // `ps` remains live every two seconds. More expensive cwd/listener
-        // enrichment runs every ten seconds and is retained between samples.
-        let includeExternalDetails = externalProcesses.isEmpty || metricsSampleSequence.isMultiple(of: 5)
+        // External processes have no history or guard. Only Resources displays
+        // them, with cwd/listener enrichment retained between ten-second scans.
+        let includeExternal = dashboardVisible
+        let includeExternalDetails = includeExternal
+            && (resources.externalProcesses.isEmpty || metricsSampleSequence.isMultiple(of: 5))
         let rootProcessIDs = Set(targets.values)
         metricsQueue.async { [weak self] in
             let sample = ProcessMetricsSampler.sample(
                 rootProcessIDs: rootProcessIDs,
-                includeExternalDetails: includeExternalDetails
+                includeExternalDetails: includeExternalDetails,
+                includeExternalProcesses: includeExternal
             )
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -209,11 +216,13 @@ final class Supervisor: ObservableObject {
                     guard let runtime = self.runtimes[serverID], runtime.pid == sampledPID else { continue }
                     runtime.updateProcessMetrics(sample.managedByRoot[sampledPID])
                 }
-                if includeExternalDetails {
-                    self.externalProcesses = sample.externalProcesses
+                if !includeExternal || !self.dashboardVisible {
+                    if !self.resources.externalProcesses.isEmpty { self.resources.externalProcesses = [] }
+                } else if includeExternalDetails {
+                    self.resources.externalProcesses = sample.externalProcesses
                 } else {
-                    let previousByPID = Dictionary(uniqueKeysWithValues: self.externalProcesses.map { ($0.pid, $0) })
-                    self.externalProcesses = sample.externalProcesses.map {
+                    let previousByPID = Dictionary(uniqueKeysWithValues: self.resources.externalProcesses.map { ($0.pid, $0) })
+                    self.resources.externalProcesses = sample.externalProcesses.map {
                         $0.preservingDetails(from: previousByPID[$0.pid])
                     }
                 }
@@ -223,7 +232,6 @@ final class Supervisor: ObservableObject {
                     $0.expireTemporaryJob()
                     $0.stopIfIdle()
                 }
-                self.bump()
             }
         }
     }
@@ -240,11 +248,11 @@ final class Supervisor: ObservableObject {
             cpuPercent: samples.values.reduce(0) { $0 + $1.cpuPercent },
             processCount: samples.values.reduce(0) { $0 + $1.processCount }
         )
-        resourceHistory.append(point)
+        resources.history.append(point)
         // Five minutes at the two-second sampling interval is enough to reveal
         // runaway growth without turning the monitor into another memory sink.
-        if resourceHistory.count > 150 {
-            resourceHistory.removeFirst(resourceHistory.count - 150)
+        if resources.history.count > 150 {
+            resources.history.removeFirst(resources.history.count - 150)
         }
 
         struct ProjectTotals {
@@ -266,7 +274,7 @@ final class Supervisor: ObservableObject {
             projectTotals[runtime.projectID] = total
         }
 
-        projectResourceHistory.append(contentsOf: projectTotals.map { projectID, total in
+        resources.projectHistory.append(contentsOf: projectTotals.map { projectID, total in
             ProjectResourceHistoryPoint(
                 timestamp: now,
                 projectID: projectID,
@@ -277,7 +285,7 @@ final class Supervisor: ObservableObject {
             )
         })
         let cutoff = now.addingTimeInterval(-300)
-        projectResourceHistory.removeAll { $0.timestamp < cutoff }
+        resources.projectHistory.removeAll { $0.timestamp < cutoff }
     }
 
     private func evaluateMemoryLimits(
@@ -287,10 +295,12 @@ final class Supervisor: ObservableObject {
     ) {
         let projectIDs = Set(projects.map(\.id))
         memoryLimitGuard.removeProjects(except: projectIDs)
-        memoryLimitRestarts = memoryLimitRestarts.filter { projectIDs.contains($0.key) }
+        if memoryLimitRestarts.keys.contains(where: { !projectIDs.contains($0) }) {
+            memoryLimitRestarts = memoryLimitRestarts.filter { projectIDs.contains($0.key) }
+        }
 
         for project in projects {
-            let running = runtimes(inProject: project.id).filter(\.isRunning)
+            let running = project.servers.compactMap { runtimes[$0.id] }.filter(\.isRunning)
             let footprint = running.reduce(UInt64(0)) { total, runtime in
                 guard let rootPID = targets[runtime.id], let metrics = samples[rootPID] else { return total }
                 return total + metrics.memoryBytes
@@ -743,8 +753,9 @@ final class Supervisor: ObservableObject {
     }
 
     func nextAvailablePort(startingAt start: Int = 3000, excluding serverID: String? = nil) -> Int {
-        Supervisor.firstAvailablePort(startingAt: start) { port in
-            server(configuredOn: port, excluding: serverID) == nil && PortInspector.occupant(of: port) == nil
+        let occupied = PortInspector.unavailablePorts()
+        return Supervisor.firstAvailablePort(startingAt: start) { port in
+            !occupied.contains(port) && server(configuredOn: port, excluding: serverID) == nil
         }
     }
 
@@ -762,15 +773,21 @@ final class Supervisor: ObservableObject {
 
     func occupant(of port: Int) -> PortOccupant? {
         guard let found = PortInspector.occupant(of: port) else { return nil }
-        let owned = runtimes.values.first { $0.status.pid == found.pid || ($0.config.port == port && $0.isRunning) }
         let container = DockerPortInspector.container(publishing: port)
+        // Read-only API calls and the conflict view inspect ports off-main.
+        // Only the ownership check needs the live supervisor.
+        let ownership = {
+            let owned = self.runtimes.values.first { $0.pid == found.pid || ($0.config.port == port && $0.isRunning) }
+            return (owned != nil || found.pid == self.localURLs.pid, owned?.id)
+        }
+        let (isOwned, serverID) = Thread.isMainThread ? ownership() : DispatchQueue.main.sync(execute: ownership)
         return PortOccupant(
             port: port,
             pid: found.pid,
             command: found.command,
             user: found.user,
-            ownedByPortly: owned != nil || found.pid == localURLs.pid,
-            serverID: owned?.id,
+            ownedByPortly: isOwned,
+            serverID: serverID,
             dockerContainerID: container?.id,
             dockerContainerName: container?.name,
             dockerComposeProject: container?.composeProject,

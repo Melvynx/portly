@@ -48,10 +48,11 @@ enum CommandDetector {
         found += others(in: base, relativeTo: base)
 
         var seen = Set<String>()
+        let unavailable = found.contains { $0.port != nil } ? reservedPorts.union(PortInspector.unavailablePorts()) : reservedPorts
         var availablePorts: [Int: Int] = [:]
         return found.filter { seen.insert($0.id).inserted }.map { suggestion in
             guard let port = suggestion.port else { return suggestion }
-            let available = availablePorts[port] ?? nextAvailablePort(startingAt: port, reservedPorts: reservedPorts)
+            let available = availablePorts[port] ?? nextAvailablePort(startingAt: port, reservedPorts: unavailable)
             availablePorts[port] = available
             let command = available != port && suggestion.supportsPortArgument
                 ? "\(suggestion.command) -- --port \(available)"
@@ -208,7 +209,7 @@ enum CommandDetector {
 
     private static func nextAvailablePort(startingAt port: Int, reservedPorts: Set<Int>) -> Int {
         for candidate in port...65_535 {
-            if !reservedPorts.contains(candidate), PortInspector.occupant(of: candidate) == nil {
+            if !reservedPorts.contains(candidate) {
                 return candidate
             }
         }

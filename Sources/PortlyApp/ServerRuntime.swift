@@ -205,7 +205,7 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
     }
 
     func updateProcessMetrics(_ metrics: ProcessMetrics?) {
-        processMetrics = metrics
+        if metrics != processMetrics { processMetrics = metrics }
         if let metrics { idle.recordCPU(metrics.cpuPercent, at: Date()) }
     }
 
@@ -289,6 +289,10 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
 
     func apply(config: ServerConfig, project: Project, settings: PortlyConfig) {
         let healthIntervalChanged = self.settings.healthIntervalSeconds != settings.healthIntervalSeconds
+        if self.config != config || projectRoot != project.root || projectName != project.name
+            || projectColorHex != project.color || self.settings.idleTimeoutSeconds != settings.idleTimeoutSeconds {
+            objectWillChange.send()
+        }
         self.config = config
         self.projectID = project.id
         self.projectName = project.name
@@ -614,7 +618,8 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
 
     private func handleHealthResult(_ ok: Bool) {
         guard isRunning else { return }
-        healthy = ok
+        let changed = healthy != ok
+        if changed { healthy = ok }
 
         if ok {
             consecutiveHealthFailures = 0
@@ -626,8 +631,12 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
                 if lastError == message { lastError = nil }
                 startupTimeoutMessage = nil
             }
-            if state != .running { setState(.running) }
-            onStateChange?()
+            if state != .running {
+                setState(.running)
+            } else if changed || config.hostname != nil {
+                // Healthy checks can repair Bonjour registrations after mDNS restarts.
+                onStateChange?()
+            }
             return
         }
 
@@ -642,13 +651,18 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
             }
             if Self.startupTimedOut(startedAt: startedAt, now: Date(), timeoutSeconds: Self.startupTimeoutSeconds) {
                 handleStartupTimeout()
+            } else if changed {
+                onStateChange?()
             }
-            onStateChange?()
             return
         }
 
         consecutiveHealthFailures += 1
-        if state == .running { setState(.unhealthy) }
+        if state == .running {
+            setState(.unhealthy)
+        } else if changed {
+            onStateChange?()
+        }
         // Three misses in a row is a hung server, not a blip.
         if consecutiveHealthFailures >= 3, config.autoRestart {
             logs.note("health check failed \(consecutiveHealthFailures)x, restarting")
@@ -656,7 +670,6 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
             let reason = startupTimeoutMessage ?? "unhealthy"
             stop(then: { [weak self] in self?.handleCrashRestart(reason: reason) })
         }
-        onStateChange?()
     }
 
     // MARK: - Startup timeout

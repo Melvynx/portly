@@ -6,6 +6,15 @@ import PortlyCore
 /// port, including Convex and websocket-only servers). An optional HTTP check
 /// catches the case where the port is bound but the app is broken.
 enum HealthChecker {
+    // Reuse connections without carrying state between unrelated probes.
+    private static let httpSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
     /// Connect to localhost with a hard timeout. Resolving localhost matters:
     /// recent Vite versions may bind only to ::1 while other servers use IPv4.
     static func tcpReachable(port: Int, timeout: TimeInterval = 2.0) -> Bool {
@@ -56,9 +65,7 @@ enum HealthChecker {
         request.timeoutInterval = timeout
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeout
-        URLSession(configuration: config).dataTask(with: request) { _, response, error in
+        httpSession.dataTask(with: request) { _, response, error in
             guard error == nil, let http = response as? HTTPURLResponse else {
                 completion(false)
                 return

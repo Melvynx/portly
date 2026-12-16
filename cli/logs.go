@@ -13,8 +13,9 @@ type logStore struct {
 	serverID     string
 	maxLines     int
 	maxBytes     int
-	entries      []logEntry
-	lastSeq      int
+	entries      []logEntry // ring buffer once full
+	oldest       int        // slot of the oldest entry once the buffer has wrapped
+	lastSeq      int        // seq of the newest entry; never reset, so cursors stay valid
 	partial      []byte
 	bytesWritten int
 	file         *os.File
@@ -69,41 +70,55 @@ func (s *logStore) ingest(chunk string) {
 func (s *logStore) emit(line string) {
 	s.lastSeq++
 	entry := logEntry{Seq: s.lastSeq, Time: isoTime{time.Now()}, Text: line}
-	s.entries = append(s.entries, entry)
-	s.trimLocked()
+	if len(s.entries) < s.maxLines {
+		s.entries = append(s.entries, entry)
+	} else {
+		s.entries[s.oldest] = entry
+		s.oldest = (s.oldest + 1) % len(s.entries)
+	}
 	s.writeToFile(entry)
 	if s.onLine != nil {
 		s.onLine(line)
 	}
 }
 
-func (s *logStore) trimLocked() {
-	if len(s.entries) > s.maxLines {
-		s.entries = append([]logEntry(nil), s.entries[len(s.entries)-s.maxLines:]...)
-	}
-}
-
 func (s *logStore) tail(count int) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if count < 1 {
-		count = 1
+	entries := s.tailLocked(count)
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.Text
 	}
-	if count > len(s.entries) {
-		count = len(s.entries)
-	}
-	out := make([]string, 0, count)
-	for _, e := range s.entries[len(s.entries)-count:] {
-		out = append(out, e.Text)
+	return out
+}
+
+// tailLocked returns the newest count entries (at least one), oldest first.
+func (s *logStore) tailLocked(count int) []logEntry {
+	count = min(max(1, count), len(s.entries))
+	out := make([]logEntry, count)
+	if count > 0 {
+		start := (s.oldest + len(s.entries) - count) % len(s.entries)
+		n := copy(out, s.entries[start:])
+		copy(out[n:], s.entries[:count-n])
 	}
 	return out
 }
 
 // query returns filtered entries and the cursor to pass as after next time.
+// Only the snapshot is taken under mu, so a grep never stalls ingestion.
 func (s *logStore) query(q logQuery) ([]logEntry, int) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return applyLogFilter(s.entries, q)
+	count := len(s.entries)
+	// Seq numbers are contiguous in the buffer: a follower only copies what it
+	// has not read, plus the entry at its cursor that keeps nextSeq right when
+	// nothing is new. Since filters by time, so it keeps the whole buffer.
+	if first := s.lastSeq - len(s.entries) + 1; q.Since.IsZero() && q.After >= first && q.After <= s.lastSeq {
+		count = s.lastSeq - q.After + 1
+	}
+	snapshot := s.tailLocked(count)
+	s.mu.Unlock()
+	return applyLogFilter(snapshot, q)
 }
 
 // loadHistory reloads the newest lines of the log files, so `portly logs`
@@ -120,15 +135,19 @@ func (s *logStore) loadHistory() {
 	if len(loaded) == 0 {
 		return
 	}
-	live := s.entries
-	s.entries = nil
-	s.lastSeq = 0
-	for _, e := range append(loaded, live...) {
+	all := append(loaded, s.tailLocked(len(s.entries))...)
+	kept := all
+	if len(kept) > s.maxLines {
+		kept = kept[len(kept)-s.maxLines:]
+	}
+	s.lastSeq = len(all) - len(kept)
+	s.entries = make([]logEntry, 0, len(kept))
+	for _, e := range kept {
 		s.lastSeq++
 		e.Seq = s.lastSeq
 		s.entries = append(s.entries, e)
 	}
-	s.trimLocked()
+	s.oldest = 0
 }
 
 // readLogTail returns up to maxLines trailing lines of a log file with their
@@ -175,9 +194,13 @@ func readLogTail(path string, maxLines int) []logEntry {
 func (s *logStore) updateLimits(maxLines, maxMB int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.maxLines = max(100, maxLines)
+	maxLines = max(100, maxLines)
+	if maxLines != s.maxLines {
+		s.entries = s.tailLocked(maxLines)
+		s.oldest = 0
+		s.maxLines = maxLines
+	}
 	s.maxBytes = max(1, maxMB) * 1_000_000
-	s.trimLocked()
 }
 
 func (s *logStore) openFile() {

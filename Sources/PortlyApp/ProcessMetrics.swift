@@ -144,8 +144,15 @@ enum ResourcePressure {
 enum ProcessMetricsSampler {
     static func sample(
         rootProcessIDs: Set<Int32>,
-        includeExternalDetails: Bool = true
+        includeExternalDetails: Bool = true,
+        includeExternalProcesses: Bool = true
     ) -> ProcessMetricsSample {
+        if !includeExternalProcesses, let managed = managedSample(roots: rootProcessIDs) {
+            return ProcessMetricsSample(managedByRoot: managed, externalProcesses: [])
+        }
+
+        // Keep ps for the dashboard: external stop revalidation compares its
+        // full command lines byte-for-byte. It also covers denied native calls.
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
         process.arguments = ["-axo", "uid=,pid=,ppid=,rss=,%cpu=,command="]
@@ -217,22 +224,12 @@ enum ProcessMetricsSampler {
             return nil
         }
 
-        struct Totals {
-            var cpuPercent = 0.0
-            var footprintBytes: UInt64 = 0
-            var residentBytes: UInt64 = 0
-            var processCount = 0
-            var processes: [ManagedProcessSnapshot] = []
-        }
-
-        var totals: [Int32: Totals] = [:]
+        var groups: [Int32: [ManagedProcessSnapshot]] = [:]
         var managedProcessIDs = Set<Int32>()
         for record in records {
             guard let root = ownerRoot(for: record.pid) else { continue }
             managedProcessIDs.insert(record.pid)
 
-            var group = totals[root, default: Totals()]
-            group.cpuPercent += record.cpuPercent
             let rssBytes = record.residentKilobytes * 1_024
             let usage: (footprintBytes: UInt64, residentBytes: UInt64)
             if let sampledUsage = resourceUsage(pid: record.pid) {
@@ -242,10 +239,7 @@ enum ProcessMetricsSampler {
                 // remains a useful lower-bound fallback for that sample.
                 usage = (rssBytes, rssBytes)
             }
-            group.footprintBytes += usage.footprintBytes
-            group.residentBytes += usage.residentBytes
-            group.processCount += 1
-            group.processes.append(
+            groups[root, default: []].append(
                 ManagedProcessSnapshot(
                     pid: record.pid,
                     parentPID: record.parentPID,
@@ -255,20 +249,11 @@ enum ProcessMetricsSampler {
                     residentMemoryBytes: usage.residentBytes
                 )
             )
-            totals[root] = group
         }
 
-        let managedByRoot = totals.mapValues { total in
-            ProcessMetrics(
-                cpuPercent: total.cpuPercent,
-                memoryBytes: total.footprintBytes,
-                residentMemoryBytes: total.residentBytes,
-                processCount: total.processCount,
-                processes: total.processes.sorted { lhs, rhs in
-                    if lhs.memoryBytes != rhs.memoryBytes { return lhs.memoryBytes > rhs.memoryBytes }
-                    return lhs.pid < rhs.pid
-                }
-            )
+        let managedByRoot = groups.mapValues(metrics)
+        guard includeExternalProcesses else {
+            return ProcessMetricsSample(managedByRoot: managedByRoot, externalProcesses: [])
         }
 
         // System-wide visibility is intentionally limited to the current
@@ -362,6 +347,87 @@ enum ProcessMetricsSampler {
             managedByRoot: managedByRoot,
             externalProcesses: externalProcesses
         )
+    }
+
+    private static func metrics(_ processes: [ManagedProcessSnapshot]) -> ProcessMetrics {
+        ProcessMetrics(
+            cpuPercent: processes.reduce(0) { $0 + $1.cpuPercent },
+            memoryBytes: processes.reduce(0) { $0 + $1.memoryBytes },
+            residentMemoryBytes: processes.reduce(0) { $0 + $1.residentMemoryBytes },
+            processCount: processes.count,
+            processes: processes.sorted { lhs, rhs in
+                if lhs.memoryBytes != rhs.memoryBytes { return lhs.memoryBytes > rhs.memoryBytes }
+                return lhs.pid < rhs.pid
+            }
+        )
+    }
+
+    /// Outside Resources, only managed trees feed the sidebar, API, guards
+    /// and history. Read ancestry once, then query only those descendants.
+    static func managedSample(roots: Set<Int32>) -> [Int32: ProcessMetrics]? {
+        guard !roots.isEmpty else { return [:] }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0 else { return nil }
+        let stride = MemoryLayout<kinfo_proc>.stride
+        // Leave room for processes born between sizing and copying.
+        var table = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 32)
+        size = table.count * stride
+        guard sysctl(&mib, 3, &table, &size, nil, 0) == 0 else { return nil }
+        var index: [Int32: Int] = [:]
+        var children: [Int32: [Int32]] = [:]
+        for i in 0..<(size / stride) {
+            let pid = table[i].kp_proc.p_pid
+            index[pid] = i
+            children[table[i].kp_eproc.e_ppid, default: []].append(pid)
+        }
+
+        var groups: [Int32: [ManagedProcessSnapshot]] = [:]
+        var visited = Set<Int32>()
+        for root in roots where index[root] != nil {
+            var pending = [root]
+            while let pid = pending.popLast() {
+                // A nested managed command owns its own descendants.
+                if pid != root && roots.contains(pid) { continue }
+                guard visited.insert(pid).inserted, let i = index[pid] else { continue }
+                pending.append(contentsOf: children[pid] ?? [])
+                guard let usage = resourceUsage(pid: pid), let cpu = cpuPercent(pid: pid) else {
+                    return nil
+                }
+                let name = withUnsafeBytes(of: table[i].kp_proc.p_comm) {
+                    String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+                }
+                groups[root, default: []].append(ManagedProcessSnapshot(
+                    pid: pid, parentPID: table[i].kp_eproc.e_ppid, command: name,
+                    cpuPercent: cpu, memoryBytes: usage.footprintBytes, residentMemoryBytes: usage.residentBytes
+                ))
+            }
+        }
+        return groups.mapValues(metrics)
+    }
+
+    /// Darwin ps reports the sum of the threads' scaled CPU usage. Lifetime
+    /// CPU averages would cause the idle guard to miss bursts of activity.
+    private static func cpuPercent(pid: Int32) -> Double? {
+        var threads = [UInt64](repeating: 0, count: 64)
+        while true {
+            let capacity = Int32(threads.count * MemoryLayout<UInt64>.stride)
+            let bytes = proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, &threads, capacity)
+            guard bytes > 0 else { return nil }
+            if bytes == capacity {
+                guard threads.count < 4096 else { return nil }
+                threads += [UInt64](repeating: 0, count: threads.count)
+                continue
+            }
+            var usage = 0
+            var info = proc_threadinfo()
+            let size = Int32(MemoryLayout<proc_threadinfo>.size)
+            for thread in threads.prefix(Int(bytes) / MemoryLayout<UInt64>.stride) {
+                guard proc_pidinfo(pid, PROC_PIDTHREADINFO, thread, &info, size) == size else { return nil }
+                usage += Int(info.pth_cpu_usage)
+            }
+            return Double(usage) * 100 / Double(TH_USAGE_SCALE)
+        }
     }
 
     private static func resourceUsage(pid: Int32) -> (footprintBytes: UInt64, residentBytes: UInt64)? {

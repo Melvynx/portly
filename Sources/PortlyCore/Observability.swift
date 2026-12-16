@@ -294,7 +294,12 @@ public enum LogFilter {
 
     /// One line of the on-disk log: `2026-12-16T10:04:05.123Z text`.
     public static func fileLine(_ text: String, at time: Date) -> String {
-        "\(writeFormatter.string(from: time)) \(text)\n"
+        "\(fileStamp(time)) \(text)\n"
+    }
+
+    /// The timestamp that starts a log file line, without the space.
+    public static func fileStamp(_ time: Date) -> String {
+        writeFormatter.string(from: time)
     }
 
     /// Parses a log file line. Older files stamped only `HH:mm:ss`: those get

@@ -85,7 +85,11 @@ final class ControlServer {
             ReadinessRoutes.respond(to: request, on: connection, supervisor: supervisor, port: port)
             return
         }
-        DispatchQueue.main.async {
+        // Reads route on a worker that hops to main only for snapshots, so
+        // encoding never runs on main; mutations route on main.
+        let read = request.method == "GET"
+        let worker = read ? DispatchQueue.global(qos: .userInitiated) : DispatchQueue.main
+        worker.async {
             let (status, body): (Int, Data)
             if let rejection = ControlRequestGuard.validate(
                 method: request.method,
@@ -94,6 +98,8 @@ final class ControlServer {
                 port: self.port
             ) {
                 (status, body) = (rejection.status, (try? self.fail(rejection.message)) ?? Data())
+            } else if read {
+                (status, body) = self.routeRead(request)
             } else {
                 (status, body) = self.routeCheckingConfigSave(request)
             }
@@ -168,7 +174,10 @@ final class ControlServer {
                 }
             }
             EventCenter.shared.wait(after: after, serverID: serverID, seconds: wait) { response in
-                send(200, (try? self.ok(response)) ?? Data())
+                // Delivered on main; up to a full ring of events is encoded off it.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    send(200, (try? self.ok(response)) ?? Data())
+                }
             }
         }
     }
@@ -236,30 +245,34 @@ final class ControlServer {
         return (500, (try? fail("Config was not saved: \(error.localizedDescription)")) ?? Data())
     }
 
-    private func route(_ request: HTTPRequest) -> (Int, Data) {
+    /// Read mutable supervisor state on main. Only immutable snapshots and
+    /// LogStore's synchronized tail cross onto the request worker.
+    func routeRead(_ request: HTTPRequest) -> (Int, Data) {
         do {
             switch (request.method, request.path) {
             case ("GET", "/ping"):
                 return (200, try ok(["pong": portlyVersion]))
 
             case ("GET", "/status"):
-                let filter: StatusFilter
-                switch try statusFilter(request.query) {
-                case .success(let parsed): filter = parsed
+                // Names resolve against live state on main; filtering (which
+                // stats directories for `problems`) and encoding run here.
+                let snapshot = try DispatchQueue.main.sync {
+                    try statusFilter(request.query).map { ($0, supervisor.status) }
+                }
+                switch snapshot {
+                case .success(let (filter, status)): return (200, try ok(filter.apply(to: status)))
                 case .failure(let error): return (404, try fail(error.message))
                 }
-                return (200, try ok(filter.apply(to: supervisor.status)))
 
             case ("GET", "/config"):
-                return (200, try ok(supervisor.settings))
-
-            case ("POST", "/start"), ("POST", "/stop"), ("POST", "/restart"):
-                let body: PortlyAPI.TargetRequest = try request.decode()
-                return (200, try ok(try act(request.path, body)))
+                return (200, try ok(DispatchQueue.main.sync { supervisor.settings }))
 
             case ("GET", "/logs"):
                 let query = request.query["server"] ?? ""
-                guard let runtime = try supervisor.resolveServer(query) else {
+                let target = try DispatchQueue.main.sync {
+                    try supervisor.resolveServer(query).map { ($0.config.name, $0) }
+                }
+                guard let (name, runtime) = target else {
                     return (404, try fail("No server matching '\(query)'"))
                 }
                 let logQuery: LogQuery
@@ -267,9 +280,10 @@ final class ControlServer {
                 case .success(let parsed): logQuery = parsed
                 case .failure(let error): return (400, try fail(error.message))
                 }
+                // LogStore is synchronized on its own queue: no main hop.
                 let result = runtime.logQuery(logQuery)
                 return (200, try ok(PortlyAPI.LogsResponse(
-                    server: runtime.config.name,
+                    server: name,
                     lines: result.entries.map(\.text),
                     entries: result.entries,
                     nextSeq: result.nextSeq
@@ -277,11 +291,37 @@ final class ControlServer {
 
             case ("GET", "/temporary/status"):
                 let id = request.query["id"] ?? ""
-                guard supervisor.temporaryRuntimeIDs.contains(id),
-                      let job = supervisor.runtime(for: id)?.temporaryJobStatus else {
+                let job = DispatchQueue.main.sync {
+                    supervisor.temporaryRuntimeIDs.contains(id) ? supervisor.runtime(for: id)?.temporaryJobStatus : nil
+                }
+                guard let job else {
                     return (404, try fail("No temporary job matching '\(id)'"))
                 }
                 return (200, try ok(job))
+
+            case ("GET", "/ports"):
+                guard let raw = request.query["port"], let port = Int(raw) else {
+                    return (400, try fail("Missing ?port="))
+                }
+                return (200, try ok(PortlyAPI.PortQueryResponse(port: port, occupant: supervisor.occupant(of: port))))
+
+            default:
+                // Routes that have no background implementation still run on main.
+                return DispatchQueue.main.sync { routeCheckingConfigSave(request) }
+            }
+        } catch let error as AmbiguousServerError {
+            return (400, (try? fail(error.localizedDescription)) ?? Data())
+        } catch {
+            return (500, (try? fail(error.localizedDescription)) ?? Data())
+        }
+    }
+
+    private func route(_ request: HTTPRequest) -> (Int, Data) {
+        do {
+            switch (request.method, request.path) {
+            case ("POST", "/start"), ("POST", "/stop"), ("POST", "/restart"):
+                let body: PortlyAPI.TargetRequest = try request.decode()
+                return (200, try ok(try act(request.path, body)))
 
             case ("POST", "/projects/add"):
                 let body: PortlyAPI.AddProjectRequest = try request.decode()
@@ -548,12 +588,6 @@ final class ControlServer {
                     message: "Moving port \(runtime.config.port.map(String.init) ?? "") to Portly"
                 )))
 
-            case ("GET", "/ports"):
-                guard let raw = request.query["port"], let port = Int(raw) else {
-                    return (400, try fail("Missing ?port="))
-                }
-                return (200, try ok(PortlyAPI.PortQueryResponse(port: port, occupant: supervisor.occupant(of: port))))
-
             case ("POST", "/ports/kill"):
                 let body: PortlyAPI.KillPortRequest = try request.decode()
                 guard let occupant = supervisor.occupant(of: body.port) else {
@@ -663,12 +697,18 @@ final class ControlServer {
 
     // MARK: - Encoding
 
+    static func responseEncoder() -> JSONEncoder {
+        let encoder = PortlyAPI.encoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return encoder
+    }
+
     private func ok<T: Codable>(_ value: T) throws -> Data {
-        try PortlyAPI.encoder().encode(PortlyAPI.Envelope(ok: true, data: value))
+        try Self.responseEncoder().encode(PortlyAPI.Envelope(ok: true, data: value))
     }
 
     private func fail(_ message: String) throws -> Data {
-        try PortlyAPI.encoder().encode(PortlyAPI.Envelope<PortlyAPI.Empty>(ok: false, data: nil, error: message))
+        try Self.responseEncoder().encode(PortlyAPI.Envelope<PortlyAPI.Empty>(ok: false, data: nil, error: message))
     }
 }
 
@@ -727,7 +767,7 @@ struct HTTPRequest {
     let body: Data
 
     init?(_ raw: Data) {
-        guard let headerEnd = HTTPRequest.range(of: Data("\r\n\r\n".utf8), in: raw) else { return nil }
+        guard let headerEnd = raw.range(of: Data("\r\n\r\n".utf8)) else { return nil }
         let headerData = raw.subdata(in: 0..<headerEnd.lowerBound)
         guard let headerText = String(data: headerData, encoding: .utf8) else { return nil }
         let lines = headerText.components(separatedBy: "\r\n")
@@ -783,19 +823,5 @@ struct HTTPRequest {
         } catch {
             throw DecodeError(message: "Invalid JSON body: \(error.localizedDescription)")
         }
-    }
-
-    private static func range(of needle: Data, in haystack: Data) -> Range<Int>? {
-        guard haystack.count >= needle.count else { return nil }
-        let bytes = [UInt8](haystack)
-        let pattern = [UInt8](needle)
-        var i = 0
-        while i <= bytes.count - pattern.count {
-            if Array(bytes[i..<(i + pattern.count)]) == pattern {
-                return i..<(i + pattern.count)
-            }
-            i += 1
-        }
-        return nil
     }
 }

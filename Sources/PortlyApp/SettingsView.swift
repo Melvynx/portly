@@ -363,7 +363,8 @@ private struct InactivitySettingsView: View {
         guard let runtime = supervisor.runtime(for: server.id) else { return nil }
         let status = runtime.status
         if runtime.isRunning, let timeout = status.idleTimeoutSeconds, let last = status.lastActivityAt {
-            let quiet = max(0, Int(Date().timeIntervalSince(last)))
+            let now = supervisor.resources.history.last?.timestamp ?? Date()
+            let quiet = max(0, Int(now.timeIntervalSince(last)))
             return "Running · quiet \(quiet / 60)m of \(timeout / 60)m"
         }
         if runtime.isRunning { return "Running" }
@@ -448,7 +449,7 @@ private struct MemoryGuardSettingsView: View {
 
     private func projectRow(_ project: Project) -> some View {
         let limit = project.effectiveMemoryLimit(global: supervisor.settings.globalMemoryLimitBytes)
-        let footprint = supervisor.projectResourceHistory.last(where: { $0.projectID == project.id })?.footprintBytes ?? 0
+        let footprint = supervisor.resources.projectHistory.last(where: { $0.projectID == project.id })?.footprintBytes ?? 0
         let ratio = limit.map { min(Double(footprint) / Double(max($0, 1)), 1) } ?? 0
         let color: Color = limit == nil ? .secondary : ratio >= 0.8 ? .orange : .green
 

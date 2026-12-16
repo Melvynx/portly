@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -81,7 +82,7 @@ func (c *portlyClient) launchDaemonIfNeeded() error {
 }
 
 func (c *portlyClient) request(method, path string, body any, dest any, autoLaunch bool) error {
-	if autoLaunch {
+	if autoLaunch && method != http.MethodGet {
 		if err := c.launchDaemonIfNeeded(); err != nil {
 			return err
 		}
@@ -102,6 +103,14 @@ func (c *portlyClient) request(method, path string, body any, dest any, autoLaun
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.http.Do(req)
+	// A GET doubles as the probe. Only retry a refused connection once,
+	// never a mutation or a timeout after the server accepted the request.
+	if autoLaunch && method == http.MethodGet && errors.Is(err, syscall.ECONNREFUSED) {
+		if err := c.launchDaemonIfNeeded(); err != nil {
+			return err
+		}
+		return c.request(method, path, body, dest, false)
+	}
 	if err != nil {
 		return clientError{msg: "Cannot reach Portly: " + err.Error()}
 	}

@@ -40,15 +40,24 @@ type procRecord struct {
 	PID        int
 	ParentPID  int
 	RSSBytes   uint64
-	Footprint  uint64
+	FromProc   bool
 	CPUPercent float64
 	CPUTicks   uint64
 	StartTime  uint64
-	Command    string
 }
 
 func sampleMetrics(rootPIDs map[int]struct{}) map[int]processMetrics {
+	if len(rootPIDs) == 0 {
+		cpuMu.Lock()
+		clear(cpuPrevious)
+		cpuMu.Unlock()
+		return map[int]processMetrics{}
+	}
 	records := listProcesses()
+	return aggregateMetrics(rootPIDs, records, linuxFootprint)
+}
+
+func aggregateMetrics(rootPIDs map[int]struct{}, records []procRecord, footprint func(int, uint64) uint64) map[int]processMetrics {
 	parent := map[int]int{}
 	for _, rec := range records {
 		parent[rec.PID] = rec.ParentPID
@@ -79,7 +88,13 @@ func sampleMetrics(rootPIDs map[int]struct{}) map[int]processMetrics {
 		m.CPUPercent += rec.CPUPercent
 		m.ActiveCPUPercent += rec.CPUPercent
 		m.CPUTicks += rec.CPUTicks
-		m.MemoryBytes += rec.Footprint
+		// Reading smaps_rollup walks the process page tables. Only pay that
+		// cost for descendants that actually contribute to a managed tree.
+		if rec.FromProc {
+			m.MemoryBytes += footprint(rec.PID, rec.RSSBytes)
+		} else {
+			m.MemoryBytes += rec.RSSBytes
+		}
 		m.ResidentMemoryBytes += rec.RSSBytes
 		m.ProcessCount++
 		if rec.PID == root {
@@ -123,16 +138,14 @@ func listLinuxProcesses() []procRecord {
 		}
 		ppid, rssPages, ticks, startTime := parseStat(string(stat))
 		rss := uint64(rssPages) * uint64(os.Getpagesize())
-		footprint := linuxFootprint(pid, rss)
 		recs = append(recs, procRecord{
 			PID:        pid,
 			ParentPID:  ppid,
 			RSSBytes:   rss,
-			Footprint:  footprint,
+			FromProc:   true,
 			CPUPercent: linuxCPUPercent(pid, ticks),
 			CPUTicks:   ticks,
 			StartTime:  startTime,
-			Command:    commandForPID(pid),
 		})
 	}
 	pruneCPUSnapshots(recs)
@@ -228,7 +241,7 @@ func linuxFootprint(pid int, rss uint64) uint64 {
 }
 
 func listPSProcesses() []procRecord {
-	cmd := exec.Command("ps", "-axo", "pid=,ppid=,rss=,%cpu=,command=")
+	cmd := exec.Command("ps", "-axo", "pid=,ppid=,rss=,%cpu=")
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	out, err := cmd.Output()
 	if err != nil {
@@ -237,7 +250,7 @@ func listPSProcesses() []procRecord {
 	var recs []procRecord
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 5 {
+		if len(fields) < 4 {
 			continue
 		}
 		pid, err1 := strconv.Atoi(fields[0])
@@ -251,9 +264,7 @@ func listPSProcesses() []procRecord {
 			PID:        pid,
 			ParentPID:  ppid,
 			RSSBytes:   rssKB * 1024,
-			Footprint:  rssKB * 1024,
 			CPUPercent: cpu,
-			Command:    strings.Join(fields[4:], " "),
 		})
 	}
 	return recs

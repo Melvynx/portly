@@ -36,6 +36,11 @@ public final class PortlyClient {
         self.session = URLSession(configuration: cfg)
     }
 
+    package init(port: Int, session: URLSession) {
+        self.port = port
+        self.session = session
+    }
+
     public var baseURL: URL { URL(string: "http://127.0.0.1:\(port)")! }
 
     public func isReachable(timeout: TimeInterval = 1.0) -> Bool {
@@ -43,11 +48,15 @@ public final class PortlyClient {
         request.timeoutInterval = timeout
         var reachable = false
         let sem = DispatchSemaphore(value: 0)
-        session.dataTask(with: request) { _, response, _ in
+        let task = session.dataTask(with: request) { _, response, _ in
             if let http = response as? HTTPURLResponse, http.statusCode == 200 { reachable = true }
             sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + timeout + 0.5)
+        }
+        task.resume()
+        guard sem.wait(timeout: .now() + timeout + 0.5) == .success else {
+            task.cancel()
+            return false
+        }
         return reachable
     }
 
@@ -83,8 +92,10 @@ public final class PortlyClient {
         as: Response.Type,
         autoLaunch: Bool = true
     ) throws -> Response {
-        if autoLaunch, !isReachable() {
-            guard launchAppIfNeeded() else { throw PortlyClientError.appNotRunning }
+        // Read requests double as the availability check. Keep preflight for
+        // mutations so a retry can never submit a command twice.
+        if autoLaunch, method != "GET", !launchAppIfNeeded() {
+            throw PortlyClientError.appNotRunning
         }
 
         // Built by hand: appendingPathComponent would escape the "?" of a query.
@@ -101,13 +112,21 @@ public final class PortlyClient {
         var result: Data?
         var transportError: Error?
         let sem = DispatchSemaphore(value: 0)
-        session.dataTask(with: request) { data, _, error in
+        let task = session.dataTask(with: request) { data, _, error in
             result = data
             transportError = error
             sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 20)
+        }
+        task.resume()
+        guard sem.wait(timeout: .now() + 20) == .success else {
+            task.cancel()
+            throw PortlyClientError.transport("no response")
+        }
 
+        if autoLaunch, method == "GET", (transportError as? URLError)?.code == .cannotConnectToHost {
+            guard launchAppIfNeeded() else { throw PortlyClientError.appNotRunning }
+            return try self.request(method, path, body: body, as: Response.self, autoLaunch: false)
+        }
         if let transportError { throw PortlyClientError.transport(transportError.localizedDescription) }
         guard let result else { throw PortlyClientError.transport("no response") }
 

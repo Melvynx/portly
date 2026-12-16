@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import PortlyCore
 
@@ -107,7 +108,51 @@ enum PortInspector {
             }
     }
 
+    /// A fresh kernel snapshot can rule out a listener without spawning lsof.
+    /// Never use it to identify or stop a process. Unknown layouts, races and
+    /// unavailable sysctls fall back to the existing owner lookup.
+    static func listeningPorts() -> Set<Int>? {
+        let name = "net.inet.tcp.pcblist64"
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var data = Data(count: size)
+        let result = data.withUnsafeMutableBytes {
+            sysctlbyname(name, $0.baseAddress, &size, nil, 0)
+        }
+        guard result == 0, size <= data.count else { return nil }
+        data.count = size
+        return parseListeningPorts(data)
+    }
+
+    static func parseListeningPorts(_ data: Data) -> Set<Int>? {
+        data.withUnsafeBytes { bytes in
+            let header = MemoryLayout<xinpgen>.stride
+            let stride = MemoryLayout<xtcpcb64>.stride
+            let end = bytes.count - header
+            guard end >= header, (end - header).isMultiple(of: stride) else { return nil }
+            let first = bytes.loadUnaligned(as: xinpgen.self)
+            let last = bytes.loadUnaligned(fromByteOffset: end, as: xinpgen.self)
+            guard first.xig_len == header, last.xig_len == header,
+                  first.xig_gen == last.xig_gen else { return nil }
+            var ports = Set<Int>()
+            for offset in Swift.stride(from: header, to: end, by: stride) {
+                let tcp = bytes.loadUnaligned(fromByteOffset: offset, as: xtcpcb64.self)
+                guard tcp.xt_len == stride else { return nil }
+                if tcp.t_state == TSI_S_LISTEN {
+                    ports.insert(Int(UInt16(bigEndian: tcp.xt_inpcb.inp_lport)))
+                }
+            }
+            return ports
+        }
+    }
+
+    /// One lookup per suggestion pass, even across a range of occupied ports.
+    static func unavailablePorts() -> Set<Int> {
+        listeningPorts() ?? Set(listenerPortsByPID().values.joined())
+    }
+
     static func occupant(of port: Int) -> (pid: Int32, command: String, user: String)? {
+        if let ports = listeningPorts(), !ports.contains(port) { return nil }
         let output = run("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-FpcLn"])
         guard !output.isEmpty else { return nil }
 
