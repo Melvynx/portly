@@ -73,7 +73,17 @@ final class ControlServer {
 
     private func respond(to request: HTTPRequest, on connection: NWConnection) {
         DispatchQueue.main.async {
-            let (status, body) = self.route(request)
+            let (status, body): (Int, Data)
+            if let rejection = ControlRequestGuard.validate(
+                method: request.method,
+                headers: request.headers,
+                bodyLength: request.body.count,
+                port: self.port
+            ) {
+                (status, body) = (rejection.status, (try? self.fail(rejection.message)) ?? Data())
+            } else {
+                (status, body) = self.routeCheckingConfigSave(request)
+            }
             var head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Error")\r\n"
             head += "Content-Type: application/json\r\n"
             head += "Content-Length: \(body.count)\r\n"
@@ -87,6 +97,16 @@ final class ControlServer {
     }
 
     // MARK: - Routing
+
+    /// Routes on the main queue, then turns any config save that failed during
+    /// the request into an error, so the API never answers ok for an unsaved change.
+    private func routeCheckingConfigSave(_ request: HTTPRequest) -> (Int, Data) {
+        supervisor.clearConfigSaveError()
+        let result = route(request)
+        guard let error = supervisor.configSaveError else { return result }
+        supervisor.clearConfigSaveError()
+        return (500, (try? fail("Config was not saved: \(error.localizedDescription)")) ?? Data())
+    }
 
     private func route(_ request: HTTPRequest) -> (Int, Data) {
         do {
@@ -107,7 +127,7 @@ final class ControlServer {
             case ("GET", "/logs"):
                 let query = request.query["server"] ?? ""
                 let tail = Int(request.query["tail"] ?? "200") ?? 200
-                guard let runtime = supervisor.resolveServer(query) else {
+                guard let runtime = try supervisor.resolveServer(query) else {
                     return (404, try fail("No server matching '\(query)'"))
                 }
                 return (200, try ok(PortlyAPI.LogsResponse(server: runtime.config.name, lines: runtime.logTail(tail))))
@@ -160,6 +180,9 @@ final class ControlServer {
                 if project.servers.contains(where: { $0.name.caseInsensitiveCompare(body.name) == .orderedSame }) {
                     return (400, try fail("\(project.name) already has a server named '\(body.name)'"))
                 }
+                if let message = PortValidation.error(for: body.port) {
+                    return (400, try fail(message))
+                }
                 if let port = body.port, let conflict = supervisor.server(configuredOn: port) {
                     let next = supervisor.nextAvailablePort(startingAt: 3000)
                     return (400, try fail(
@@ -207,6 +230,9 @@ final class ControlServer {
                 guard FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory), isDirectory.boolValue else {
                     return (400, try fail("Directory does not exist: \(directory)"))
                 }
+                if let message = PortValidation.error(for: body.port) {
+                    return (400, try fail(message))
+                }
                 if let port = body.port {
                     if let conflict = supervisor.server(configuredOn: port) {
                         let next = supervisor.nextAvailablePort(startingAt: port + 1)
@@ -237,7 +263,7 @@ final class ControlServer {
 
             case ("POST", "/actions/run"):
                 let body: PortlyAPI.RunServerActionRequest = try request.decode()
-                guard let runtime = supervisor.resolveServer(body.server),
+                guard let runtime = try supervisor.resolveServer(body.server),
                       !supervisor.temporaryRuntimeIDs.contains(runtime.id) else {
                     return (404, try fail("No configured server matching '\(body.server)'"))
                 }
@@ -299,7 +325,7 @@ final class ControlServer {
                 }
                 let value = body.seconds.map { $0 == 0 ? "off" : IdleTimeout.describe($0) }
                 if let query = body.server {
-                    guard let runtime = supervisor.resolveServer(query),
+                    guard let runtime = try supervisor.resolveServer(query),
                           !supervisor.temporaryRuntimeIDs.contains(runtime.id) else {
                         return (404, try fail("No configured server matching '\(query)'"))
                     }
@@ -320,7 +346,7 @@ final class ControlServer {
 
             case ("POST", "/servers/update"):
                 let body: PortlyAPI.UpdateServerRequest = try request.decode()
-                guard let runtime = supervisor.resolveServer(body.server) else {
+                guard let runtime = try supervisor.resolveServer(body.server) else {
                     return (404, try fail("No server matching '\(body.server)'"))
                 }
                 var config = runtime.config
@@ -345,6 +371,9 @@ final class ControlServer {
                 guard validActions(config.actions) else {
                     return (400, try fail("Actions need unique non-empty names and non-empty commands"))
                 }
+                if let message = PortValidation.error(for: config.port) {
+                    return (400, try fail(message))
+                }
                 if let port = config.port, let conflict = supervisor.server(configuredOn: port, excluding: config.id) {
                     let next = supervisor.nextAvailablePort(startingAt: 3000, excluding: config.id)
                     return (400, try fail(
@@ -356,7 +385,7 @@ final class ControlServer {
 
             case ("POST", "/servers/remove"):
                 let body: PortlyAPI.RemoveRequest = try request.decode()
-                guard let query = body.server, let runtime = supervisor.resolveServer(query) else {
+                guard let query = body.server, let runtime = try supervisor.resolveServer(query) else {
                     return (404, try fail("No server matching '\(body.server ?? "")'"))
                 }
                 let name = runtime.config.name
@@ -365,7 +394,7 @@ final class ControlServer {
 
             case ("POST", "/servers/take-over"):
                 let body: PortlyAPI.TakeOverRequest = try request.decode()
-                guard let runtime = supervisor.resolveServer(body.server) else {
+                guard let runtime = try supervisor.resolveServer(body.server) else {
                     return (404, try fail("No server matching '\(body.server)'"))
                 }
                 guard runtime.takeOverPort() else {
@@ -419,6 +448,8 @@ final class ControlServer {
             }
         } catch let error as HTTPRequest.DecodeError {
             return (400, (try? fail(error.message)) ?? Data())
+        } catch let error as AmbiguousServerError {
+            return (400, (try? fail(error.localizedDescription)) ?? Data())
         } catch {
             return (500, (try? fail(error.localizedDescription)) ?? Data())
         }
@@ -428,7 +459,7 @@ final class ControlServer {
         let verb = String(path.dropFirst())
 
         if let query = target.server {
-            guard let runtime = supervisor.resolveServer(query) else {
+            guard let runtime = try supervisor.resolveServer(query) else {
                 throw HTTPRequest.DecodeError(message: "No server matching '\(query)'")
             }
             apply(verb, to: runtime)
@@ -447,7 +478,12 @@ final class ControlServer {
             )
         }
 
-        // No target: act on everything. Only meaningful for stop.
+        // Acting on everything must be explicit, and only stop supports it:
+        // a bare start/restart would also revive finished temporary jobs.
+        guard verb == "stop", target.all == true else {
+            let allHint = verb == "stop" ? ", or \"all\": true" : ""
+            throw HTTPRequest.DecodeError(message: "Pass a \"server\" or a \"project\"\(allHint).")
+        }
         let all = Array(supervisor.runtimes.values)
         all.forEach { apply(verb, to: $0) }
         return PortlyAPI.ActionResponse(affected: all.map(\.id), message: "\(verb) all servers")
@@ -493,6 +529,45 @@ final class ControlServer {
     }
 }
 
+// MARK: - Request guard
+
+/// Blocks browser-originated requests. The API is unauthenticated on purpose
+/// (local tools call it), so any web page could otherwise POST a `text/plain`
+/// "simple" request to /temporary/run, or read /config through DNS rebinding.
+enum ControlRequestGuard {
+    struct Rejection: Equatable {
+        let status: Int
+        let message: String
+    }
+
+    /// `headers` keys must be lowercased. Returns nil when the request may proceed.
+    static func validate(method: String, headers: [String: String], bodyLength: Int, port: Int) -> Rejection? {
+        // DNS rebinding: a hostile name resolving to 127.0.0.1 still sends its own Host.
+        let allowedHosts: Set<String> = ["127.0.0.1:\(port)", "localhost:\(port)", "[::1]:\(port)"]
+        let host = headers["host"]?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        guard allowedHosts.contains(host) else {
+            return Rejection(status: 421, message: "Host '\(host)' is not allowed; use 127.0.0.1:\(port)")
+        }
+        // Browsers send Origin on every cross-origin request; local tools never do.
+        if headers["origin"] != nil {
+            return Rejection(status: 403, message: "Browser requests are not allowed")
+        }
+        if let site = headers["sec-fetch-site"], site.trimmingCharacters(in: .whitespaces).lowercased() != "none" {
+            return Rejection(status: 403, message: "Browser requests are not allowed")
+        }
+        // application/json is never a CORS "simple" content type, so browsers must preflight it.
+        if method == "POST" || bodyLength > 0 {
+            let mediaType = headers["content-type"]?
+                .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+            guard mediaType == "application/json" else {
+                return Rejection(status: 415, message: "Content-Type must be application/json")
+            }
+        }
+        return nil
+    }
+}
+
 // MARK: - Minimal HTTP request parser
 
 struct HTTPRequest {
@@ -503,6 +578,9 @@ struct HTTPRequest {
     let method: String
     let path: String
     let query: [String: String]
+    /// Lowercased names. A repeated header is joined with ", ", so a doubled
+    /// Host never matches an allowed value.
+    let headers: [String: String]
     let body: Data
 
     init?(_ raw: Data) {
@@ -531,10 +609,20 @@ struct HTTPRequest {
             query = [:]
         }
 
-        var contentLength = 0
-        for line in lines.dropFirst() where line.lowercased().hasPrefix("content-length:") {
-            contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+        var parsedHeaders: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if let existing = parsedHeaders[name] {
+                parsedHeaders[name] = existing + ", " + value
+            } else {
+                parsedHeaders[name] = value
+            }
         }
+        headers = parsedHeaders
+
+        let contentLength = parsedHeaders["content-length"].flatMap { Int($0) } ?? 0
 
         let bodyStart = headerEnd.upperBound
         let available = raw.count - bodyStart

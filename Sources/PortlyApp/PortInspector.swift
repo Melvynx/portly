@@ -15,6 +15,7 @@ enum PortInspector {
         case listenerChanged
         case processRefused(Int32)
         case docker(String)
+        case dockerBackend(port: Int, command: String)
 
         var errorDescription: String? {
             switch self {
@@ -22,8 +23,22 @@ enum PortInspector {
             case .listenerChanged: return "The listener changed before Portly could stop it. Refresh and try again."
             case .processRefused(let pid): return "Process \(pid) refused the stop request."
             case .docker(let message): return message
+            case .dockerBackend(let port, let command):
+                return "Refusing to signal the Docker backend (\(command)) on port \(port): it serves every container. "
+                    + "Portly could not identify the container publishing this port; stop it with "
+                    + "`docker ps --filter publish=\(port)` and `docker stop <container>`."
             }
         }
+    }
+
+    /// Processes that forward ports for a whole container runtime. Signalling
+    /// one would stop every container (and Docker Desktop itself), never just
+    /// the listener on one port. `lsof` truncates names to 15 characters, so
+    /// match on stable prefixes (`com.docker.backe`).
+    static func isDockerBackendCommand(_ command: String) -> Bool {
+        let lower = command.lowercased()
+        let markers = ["com.docker", "dockerd", "docker desktop", "vpnkit", "orbstack", "limactl"]
+        return markers.contains { lower.contains($0) }
     }
 
     struct Listener: Identifiable, Hashable {
@@ -178,6 +193,13 @@ enum PortInspector {
             case .failure(let error):
                 return .failure(.docker(error.localizedDescription))
             }
+        }
+
+        // The container lookup failed (Docker CLI missing, daemon busy, or the
+        // port forwarded by the VM itself). SIGTERM on the backend would take
+        // down every container and Docker Desktop with them, so refuse.
+        if isDockerBackendCommand(occupant.command) {
+            return .failure(.dockerBackend(port: port, command: occupant.command))
         }
 
         guard kill(pid: occupant.pid) else { return .failure(.processRefused(occupant.pid)) }

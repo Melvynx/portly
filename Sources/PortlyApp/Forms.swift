@@ -427,16 +427,23 @@ struct ServerForm: View {
         guard hostnameError == nil else { return false }
         let hasRequiredFields = !name.trimmingCharacters(in: .whitespaces).isEmpty
             && !command.trimmingCharacters(in: .whitespaces).isEmpty
-        if showsAutomaticSetup { return selectedSuggestionID != nil && hasRequiredFields && parsedActions != nil }
-        return hasRequiredFields && parsedActions != nil
+        let portIsValid = PortValidation.parse(portText) != .invalid
+        if showsAutomaticSetup {
+            return selectedSuggestionID != nil && hasRequiredFields && parsedActions != nil && portIsValid
+        }
+        return hasRequiredFields && parsedActions != nil && portIsValid
     }
 
     private var portHelpText: String {
-        if let port = Int(portText.trimmingCharacters(in: .whitespaces)) {
+        switch PortValidation.parse(portText) {
+        case .valid(let port):
             let address = localName ?? "localhost:\(port)"
             return "Portly opens http://\(address) and checks the server on port \(port)."
+        case .invalid:
+            return "\(PortValidation.rangeMessage)."
+        case .empty:
+            return "Leave the port empty only when this command does not start a local server."
         }
-        return "Leave the port empty only when this command does not start a local server."
     }
 
     private func apply(_ suggestion: CommandDetector.Suggestion) {
@@ -554,7 +561,7 @@ struct ServerForm: View {
             id: server?.id ?? ServerConfig.newID(),
             name: name.trimmingCharacters(in: .whitespaces),
             command: command.trimmingCharacters(in: .whitespaces),
-            port: Int(portText.trimmingCharacters(in: .whitespaces)),
+            port: PortValidation.parse(portText).port,
             hostname: localName,
             directory: directory.isEmpty ? nil : directory,
             env: env,
@@ -671,7 +678,7 @@ struct TemporaryProcessForm: View {
                             name.trimmingCharacters(in: .whitespacesAndNewlines),
                             command.trimmingCharacters(in: .whitespacesAndNewlines),
                             NSString(string: directory).expandingTildeInPath,
-                            Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                            PortValidation.parse(portText).port,
                             healthURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
                             timeoutSeconds
                         )
@@ -695,7 +702,7 @@ struct TemporaryProcessForm: View {
             && FileManager.default.fileExists(atPath: resolvedDirectory, isDirectory: &isDirectory)
             && isDirectory.boolValue
             && TemporaryTimeout.parse(timeoutText) != nil
-            && (portText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || Int(portText) != nil)
+            && PortValidation.parse(portText) != .invalid
     }
 
     private func chooseDirectory() {

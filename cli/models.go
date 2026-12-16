@@ -259,11 +259,14 @@ func (c PortlyConfig) resolveProject(query string) *Project {
 	return nil
 }
 
-func (c PortlyConfig) resolveServer(query string) *resolvedServer {
+// resolveServer matches an exact id, "project/server", or a bare
+// case-insensitive name. A bare name shared by several servers returns an
+// *ambiguousServerError instead of silently picking the first one.
+func (c PortlyConfig) resolveServer(query string) (*resolvedServer, error) {
 	for i := range c.Projects {
 		for j := range c.Projects[i].Servers {
 			if c.Projects[i].Servers[j].ID == query {
-				return &resolvedServer{Project: &c.Projects[i], Server: &c.Projects[i].Servers[j]}
+				return &resolvedServer{Project: &c.Projects[i], Server: &c.Projects[i].Servers[j]}, nil
 			}
 		}
 	}
@@ -271,23 +274,44 @@ func (c PortlyConfig) resolveServer(query string) *resolvedServer {
 	if len(parts) == 2 {
 		p := c.resolveProject(parts[0])
 		if p == nil {
-			return nil
+			return nil, nil
 		}
 		for j := range p.Servers {
 			if strings.EqualFold(p.Servers[j].Name, parts[1]) {
-				return &resolvedServer{Project: p, Server: &p.Servers[j]}
+				return &resolvedServer{Project: p, Server: &p.Servers[j]}, nil
 			}
 		}
-		return nil
+		return nil, nil
 	}
+	var matches []*resolvedServer
 	for i := range c.Projects {
 		for j := range c.Projects[i].Servers {
 			if strings.EqualFold(c.Projects[i].Servers[j].Name, query) {
-				return &resolvedServer{Project: &c.Projects[i], Server: &c.Projects[i].Servers[j]}
+				matches = append(matches, &resolvedServer{Project: &c.Projects[i], Server: &c.Projects[i].Servers[j]})
 			}
 		}
 	}
-	return nil
+	if len(matches) > 1 {
+		candidates := make([]string, len(matches))
+		for i, m := range matches {
+			candidates[i] = m.Project.Name + "/" + m.Server.Name
+		}
+		return nil, &ambiguousServerError{Query: query, Candidates: candidates}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	return nil, nil
+}
+
+// ambiguousServerError reports every "project/server" a bare name matched.
+type ambiguousServerError struct {
+	Query      string
+	Candidates []string
+}
+
+func (e *ambiguousServerError) Error() string {
+	return "ambiguous server '" + e.Query + "': matches " + strings.Join(e.Candidates, ", ") + " — use project/server"
 }
 
 type resolvedServer struct {

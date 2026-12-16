@@ -129,6 +129,56 @@ final class LogStore {
         openFile()
     }
 
+    /// Closes the log and deletes it with its rotated copy. Used when a
+    /// temporary job is pruned, so finished jobs do not pile up on disk.
+    func removeFiles() {
+        queue.async {
+            try? self.handle?.close()
+            self.handle = nil
+            self.bytesWritten = 0
+            let url = PortlyPaths.logFile(forServer: self.serverID)
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: url.deletingPathExtension().appendingPathExtension("1.log"))
+        }
+    }
+
+    /// The job id for a temporary job log (`tmp_ab12cd34.log` or its rotated
+    /// `tmp_ab12cd34.1.log`), or nil for any other file.
+    static func temporaryServerID(fromLogFileName name: String) -> String? {
+        guard name.hasPrefix("tmp_"), name.hasSuffix(".log") else { return nil }
+        var id = String(name.dropLast(".log".count))
+        if id.hasSuffix(".1") { id = String(id.dropLast(2)) }
+        return id
+    }
+
+    /// Deletes temporary job logs older than `maxAge` whose job is not live.
+    /// Temporary jobs never survive a relaunch, so without this sweep their
+    /// logs would stay on disk forever.
+    @discardableResult
+    static func sweepTemporaryLogs(
+        in directory: URL = PortlyPaths.logsDirectory,
+        olderThan maxAge: TimeInterval,
+        excluding liveIDs: Set<String> = [],
+        now: Date = Date()
+    ) -> Int {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey]
+        ) else { return 0 }
+        var removed = 0
+        for url in urls {
+            guard let id = temporaryServerID(fromLogFileName: url.lastPathComponent),
+                  !liveIDs.contains(id),
+                  let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
+                  values.isRegularFile == true,
+                  let modified = values.contentModificationDate,
+                  now.timeIntervalSince(modified) >= maxAge else { continue }
+            if (try? fm.removeItem(at: url)) != nil { removed += 1 }
+        }
+        return removed
+    }
+
     // MARK: - Helpers
 
     private static let formatter: DateFormatter = {

@@ -211,7 +211,7 @@ func cmdStop(g globalOpts, args []string) int {
 	if !*all && server == "" && *project == "" {
 		fail("Pass a server name, --project <name>, or --all.")
 	}
-	body := targetRequest{}
+	body := actRequest{All: *all}
 	if server != "" {
 		body.Server = &server
 	}

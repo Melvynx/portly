@@ -51,7 +51,7 @@ func startAPI(sup *supervisor, port int) (*apiServer, error) {
 	mux.HandleFunc("/ports/kill", srv.post(srv.killPort))
 	mux.HandleFunc("/open", srv.post(srv.open))
 	mux.HandleFunc("/quit", srv.post(srv.quit))
-	srv.http = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv.http = &http.Server{Handler: srv.guard(mux), ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.http.Serve(ln) }()
 	return srv, nil
 }
@@ -59,6 +59,53 @@ func startAPI(sup *supervisor, port int) (*apiServer, error) {
 func (s *apiServer) close() {
 	_ = s.http.Close()
 	_ = s.listener.Close()
+}
+
+// guard blocks browser-originated requests before routing. The API is
+// unauthenticated on purpose (local tools call it), so any web page could
+// otherwise POST a text/plain "simple" request to /temporary/run, or read
+// /config through DNS rebinding.
+func (s *apiServer) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hasBody := r.ContentLength != 0
+		if status, message := validateControlRequest(r.Method, r.Host, r.Header, hasBody, s.port); status != 0 {
+			writeFail(w, status, message)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// validateControlRequest returns 0 when the request may proceed, otherwise
+// the HTTP status and message to reject it with.
+func validateControlRequest(method, host string, header http.Header, hasBody bool, port int) (int, string) {
+	// DNS rebinding: a hostile name resolving to 127.0.0.1 still sends its own Host.
+	p := strconv.Itoa(port)
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "127.0.0.1:" + p, "localhost:" + p, "[::1]:" + p:
+	default:
+		return http.StatusMisdirectedRequest, "Host '" + host + "' is not allowed; use 127.0.0.1:" + p
+	}
+	// Browsers send Origin on every cross-origin request; local tools never do.
+	if len(header.Values("Origin")) > 0 {
+		return http.StatusForbidden, "Browser requests are not allowed"
+	}
+	if sites := header.Values("Sec-Fetch-Site"); len(sites) > 0 && (len(sites) > 1 || strings.ToLower(strings.TrimSpace(sites[0])) != "none") {
+		return http.StatusForbidden, "Browser requests are not allowed"
+	}
+	// application/json is never a CORS "simple" content type, so browsers must preflight it.
+	if method == http.MethodPost || hasBody {
+		types := header.Values("Content-Type")
+		mediaType := ""
+		if len(types) == 1 {
+			mediaType, _, _ = strings.Cut(types[0], ";")
+			mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+		}
+		if mediaType != "application/json" {
+			return http.StatusUnsupportedMediaType, "Content-Type must be application/json"
+		}
+	}
+	return 0, ""
 }
 
 func (s *apiServer) get(fn http.HandlerFunc) http.HandlerFunc {
@@ -99,7 +146,11 @@ func (s *apiServer) logs(w http.ResponseWriter, r *http.Request) {
 	if tail == 0 {
 		tail = 200
 	}
-	rt := s.sup.resolveRuntime(query)
+	rt, resolveErr := s.sup.resolveRuntime(query)
+	if resolveErr != nil {
+		writeFail(w, http.StatusBadRequest, resolveErr.Error())
+		return
+	}
 	if rt == nil {
 		writeFail(w, http.StatusNotFound, "No server matching '"+query+"'")
 		return
@@ -135,14 +186,25 @@ func (s *apiServer) start(w http.ResponseWriter, r *http.Request)   { s.act(w, r
 func (s *apiServer) stop(w http.ResponseWriter, r *http.Request)    { s.act(w, r, "stop") }
 func (s *apiServer) restart(w http.ResponseWriter, r *http.Request) { s.act(w, r, "restart") }
 
+// actRequest is the body of /start, /stop and /restart. Acting on every
+// server needs an explicit "all": true, and only stop accepts it.
+type actRequest struct {
+	targetRequest
+	All bool `json:"all,omitempty"`
+}
+
 func (s *apiServer) act(w http.ResponseWriter, r *http.Request, verb string) {
-	var body targetRequest
+	var body actRequest
 	if err := decodeBody(r, &body); err != nil {
 		writeFail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if body.Server != nil {
-		rt := s.sup.resolveRuntime(*body.Server)
+		rt, resolveErr := s.sup.resolveRuntime(*body.Server)
+		if resolveErr != nil {
+			writeFail(w, http.StatusBadRequest, resolveErr.Error())
+			return
+		}
 		if rt == nil {
 			writeFail(w, http.StatusNotFound, "No server matching '"+*body.Server+"'")
 			return
@@ -164,6 +226,15 @@ func (s *apiServer) act(w http.ResponseWriter, r *http.Request, verb string) {
 			ids = append(ids, rt.id)
 		}
 		writeOK(w, actionResponse{Affected: ids, Message: fmt.Sprintf("%s %d server(s) in %s", verb, len(runtimes), project.Name)})
+		return
+	}
+	// A bare start/restart would also revive finished temporary jobs.
+	if verb != "stop" || !body.All {
+		hint := ""
+		if verb == "stop" {
+			hint = `, or "all": true`
+		}
+		writeFail(w, http.StatusBadRequest, `Pass a "server" or a "project"`+hint+".")
 		return
 	}
 	all := s.sup.allRuntimes()
@@ -209,7 +280,11 @@ func (s *apiServer) addProject(w http.ResponseWriter, r *http.Request) {
 		writeFail(w, http.StatusBadRequest, "Custom memory limit must be between 128 MB and 1 TB")
 		return
 	}
-	project := s.sup.addProject(body.Name, root, body.Icon, body.Color, mode, body.MemoryLimitBytes)
+	project, saveErr := s.sup.addProject(body.Name, root, body.Icon, body.Color, mode, body.MemoryLimitBytes)
+	if saveErr != nil {
+		writeFail(w, http.StatusInternalServerError, "Config was not saved: "+saveErr.Error())
+		return
+	}
 	writeOK(w, project)
 }
 
@@ -229,7 +304,10 @@ func (s *apiServer) removeProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, name := project.ID, project.Name
-	s.sup.removeProject(id)
+	if saveErr := s.sup.removeProject(id); saveErr != nil {
+		writeFail(w, http.StatusInternalServerError, "Config was not saved: "+saveErr.Error())
+		return
+	}
 	writeOK(w, actionResponse{Affected: []string{id}, Message: "Removed project " + name})
 }
 
@@ -280,7 +358,10 @@ func (s *apiServer) addServer(w http.ResponseWriter, r *http.Request) {
 	if body.Actions != nil {
 		server.Actions = body.Actions
 	}
-	s.sup.addServer(project.ID, server)
+	if saveErr := s.sup.addServer(project.ID, server); saveErr != nil {
+		writeFail(w, http.StatusInternalServerError, "Config was not saved: "+saveErr.Error())
+		return
+	}
 	if body.Start != nil && *body.Start {
 		s.sup.start(server.ID)
 	}
@@ -293,7 +374,11 @@ func (s *apiServer) updateServer(w http.ResponseWriter, r *http.Request) {
 		writeFail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rt := s.sup.resolveRuntime(body.Server)
+	rt, resolveErr := s.sup.resolveRuntime(body.Server)
+	if resolveErr != nil {
+		writeFail(w, http.StatusBadRequest, resolveErr.Error())
+		return
+	}
 	if rt == nil {
 		writeFail(w, http.StatusNotFound, "No server matching '"+body.Server+"'")
 		return
@@ -337,7 +422,10 @@ func (s *apiServer) updateServer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.sup.updateServer(cfg)
+	if saveErr := s.sup.updateServer(cfg); saveErr != nil {
+		writeFail(w, http.StatusInternalServerError, "Config was not saved: "+saveErr.Error())
+		return
+	}
 	writeOK(w, cfg)
 }
 
@@ -351,13 +439,20 @@ func (s *apiServer) removeServer(w http.ResponseWriter, r *http.Request) {
 		writeFail(w, http.StatusNotFound, "No server matching ''")
 		return
 	}
-	rt := s.sup.resolveRuntime(*body.Server)
+	rt, resolveErr := s.sup.resolveRuntime(*body.Server)
+	if resolveErr != nil {
+		writeFail(w, http.StatusBadRequest, resolveErr.Error())
+		return
+	}
 	if rt == nil {
 		writeFail(w, http.StatusNotFound, "No server matching '"+*body.Server+"'")
 		return
 	}
 	id, name := rt.id, rt.config.Name
-	s.sup.removeServer(id)
+	if saveErr := s.sup.removeServer(id); saveErr != nil {
+		writeFail(w, http.StatusInternalServerError, "Config was not saved: "+saveErr.Error())
+		return
+	}
 	writeOK(w, actionResponse{Affected: []string{id}, Message: "Removed server " + name})
 }
 
@@ -367,7 +462,11 @@ func (s *apiServer) takeOver(w http.ResponseWriter, r *http.Request) {
 		writeFail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rt := s.sup.resolveRuntime(body.Server)
+	rt, resolveErr := s.sup.resolveRuntime(body.Server)
+	if resolveErr != nil {
+		writeFail(w, http.StatusBadRequest, resolveErr.Error())
+		return
+	}
 	if rt == nil {
 		writeFail(w, http.StatusNotFound, "No server matching '"+body.Server+"'")
 		return
@@ -438,7 +537,11 @@ func (s *apiServer) runAction(w http.ResponseWriter, r *http.Request) {
 		writeFail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rt := s.sup.resolveRuntime(body.Server)
+	rt, resolveErr := s.sup.resolveRuntime(body.Server)
+	if resolveErr != nil {
+		writeFail(w, http.StatusBadRequest, resolveErr.Error())
+		return
+	}
 	if rt == nil || s.sup.isTemporaryID(rt.id) {
 		writeFail(w, http.StatusNotFound, "No configured server matching '"+body.Server+"'")
 		return
@@ -487,7 +590,10 @@ func (s *apiServer) memoryLimit(w http.ResponseWriter, r *http.Request) {
 			writeFail(w, http.StatusBadRequest, "Custom memory limit must be between 128 MB and 1 TB")
 			return
 		}
-		s.sup.updateProjectMemoryLimit(project.ID, body.Mode, body.Bytes)
+		if saveErr := s.sup.updateProjectMemoryLimit(project.ID, body.Mode, body.Bytes); saveErr != nil {
+			writeFail(w, http.StatusInternalServerError, "Config was not saved: "+saveErr.Error())
+			return
+		}
 		value := string(body.Mode)
 		if body.Mode == MemoryCustom {
 			value = displayMemorySize(*body.Bytes)
@@ -507,7 +613,10 @@ func (s *apiServer) memoryLimit(w http.ResponseWriter, r *http.Request) {
 	if body.Mode == MemoryCustom {
 		bytes = body.Bytes
 	}
-	s.sup.updateGlobalMemoryLimit(bytes)
+	if saveErr := s.sup.updateGlobalMemoryLimit(bytes); saveErr != nil {
+		writeFail(w, http.StatusInternalServerError, "Config was not saved: "+saveErr.Error())
+		return
+	}
 	value := "off"
 	if body.Mode == MemoryCustom {
 		value = displayMemorySize(*body.Bytes)
@@ -535,13 +644,20 @@ func (s *apiServer) idleTimeout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.Server != nil {
-		rt := s.sup.resolveRuntime(*body.Server)
+		rt, resolveErr := s.sup.resolveRuntime(*body.Server)
+		if resolveErr != nil {
+			writeFail(w, http.StatusBadRequest, resolveErr.Error())
+			return
+		}
 		if rt == nil || rt.isTemporary() {
 			writeFail(w, http.StatusNotFound, "No configured server matching '"+*body.Server+"'")
 			return
 		}
 		st := rt.status()
-		s.sup.updateServerIdleTimeout(rt.id, body.Seconds)
+		if saveErr := s.sup.updateServerIdleTimeout(rt.id, body.Seconds); saveErr != nil {
+			writeFail(w, http.StatusInternalServerError, "Config was not saved: "+saveErr.Error())
+			return
+		}
 		writeOK(w, actionResponse{Affected: []string{rt.id}, Message: "Idle timeout for " + st.ProjectName + "/" + st.Name + ": " + value})
 		return
 	}
@@ -549,7 +665,10 @@ func (s *apiServer) idleTimeout(w http.ResponseWriter, r *http.Request) {
 		writeFail(w, http.StatusBadRequest, "The global idle timeout can be a duration or off, not inherit")
 		return
 	}
-	s.sup.updateGlobalIdleTimeout(body.Seconds)
+	if saveErr := s.sup.updateGlobalIdleTimeout(body.Seconds); saveErr != nil {
+		writeFail(w, http.StatusInternalServerError, "Config was not saved: "+saveErr.Error())
+		return
+	}
 	writeOK(w, actionResponse{Affected: []string{}, Message: "Global idle timeout: " + value})
 }
 

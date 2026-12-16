@@ -28,10 +28,13 @@ public enum PortlyAPI {
         public var server: String?
         /// Project id or name. Acts on every server in the project.
         public var project: String?
+        /// Stop only: act on every server. Required, a bare request is rejected.
+        public var all: Bool?
 
-        public init(server: String? = nil, project: String? = nil) {
+        public init(server: String? = nil, project: String? = nil, all: Bool? = nil) {
             self.server = server
             self.project = project
+            self.all = all
         }
     }
 

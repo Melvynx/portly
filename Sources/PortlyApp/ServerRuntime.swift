@@ -52,6 +52,9 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
     private var temporaryStartedAt: Date?
     private var temporaryStoppedByUser = false
     private var timeoutWork: DispatchWorkItem?
+    /// Set when the process never became healthy within the startup timeout,
+    /// cleared on the next healthy probe or spawn.
+    private var startupTimeoutMessage: String?
     /// Main-thread only.
     private var idle = IdleTracker()
 
@@ -141,10 +144,12 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
     var temporaryJobStatus: TemporaryJobStatus? {
         guard let timeoutSeconds = temporaryTimeoutSeconds else { return nil }
         let jobState: TemporaryJobState
-        if temporaryTimedOut {
-            jobState = .timedOut
-        } else if isRunning {
+        // Between the timeout's SIGTERM and the actual exit the job is still
+        // running: `portly wait` must not return 124 while the group lives.
+        if isRunning {
             jobState = .running
+        } else if temporaryTimedOut {
+            jobState = .timedOut
         } else if state == .failed || (lastExitCode.map { $0 != 0 } ?? false) {
             jobState = .failed
         } else if temporaryStoppedByUser {
@@ -313,7 +318,19 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
         restart()
     }
 
+    /// True once a temporary job's process has exited and its result is final.
+    var isFinishedTemporaryJob: Bool {
+        isTemporaryJob && !isRunning && process == nil && temporaryFinishedAt != nil
+    }
+
     func stop(then completion: (() -> Void)? = nil) {
+        // Stop/Kill All must not rewrite a finished job's result: a success
+        // would become "stopped" and `portly wait` would exit 130.
+        if isFinishedTemporaryJob {
+            takeoverPending = false
+            completion?()
+            return
+        }
         if isTemporaryJob, !temporaryTimedOut {
             temporaryStoppedByUser = true
         }
@@ -353,6 +370,7 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
     private func spawn() {
         setState(.starting)
         lastError = nil
+        startupTimeoutMessage = nil
         idleStoppedAt = nil
         healthy = false
         consecutiveHealthFailures = 0
@@ -432,15 +450,28 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
         let deadline = Date().addingTimeInterval(TimeInterval(seconds))
         temporaryDeadline = deadline
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isRunning else { return }
-            self.temporaryTimedOut = true
-            self.lastError = "Timed out after \(TemporaryTimeout.display(seconds))"
-            self.logs.note(self.lastError!)
-            self.terminal?.feed(text: "\r\n\u{1B}[31m[portly] \(self.lastError!)\u{1B}[0m\r\n")
-            self.stop()
+            self?.expireTemporaryJob(force: true)
         }
         timeoutWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval(seconds), execute: work)
+        // `wallDeadline` keeps counting while the Mac sleeps; `deadline` is
+        // monotonic and let a job overrun its timeout by the whole sleep.
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + TimeInterval(seconds), execute: work)
+    }
+
+    /// Stops a running temporary job whose wall-clock deadline has passed.
+    /// The metrics tick calls this too (`force: false`), as a backstop for a
+    /// deadline that passed while the Mac was asleep.
+    func expireTemporaryJob(now: Date = Date(), force: Bool = false) {
+        guard let seconds = temporaryTimeoutSeconds,
+              !temporaryTimedOut,
+              isRunning,
+              let deadline = temporaryDeadline,
+              force || now >= deadline else { return }
+        temporaryTimedOut = true
+        lastError = "Timed out after \(TemporaryTimeout.display(seconds))"
+        logs.note(lastError!)
+        terminal?.feed(text: "\r\n\u{1B}[31m[portly] \(lastError!)\u{1B}[0m\r\n")
+        stop()
     }
 
     /// Stop a listener launched outside Portly, then start this configured
@@ -556,13 +587,22 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
         if ok {
             consecutiveHealthFailures = 0
             lastHealthyAt = Date()
+            if let message = startupTimeoutMessage {
+                if lastError == message { lastError = nil }
+                startupTimeoutMessage = nil
+            }
             if state != .running { setState(.running) }
             onStateChange?()
             return
         }
 
-        // Grace period: a starting server has not bound its port yet.
+        // Grace period: a starting server has not bound its port yet. Past
+        // the startup timeout (for example Vite ignoring PORT), surface it as
+        // unhealthy so the regular restart policy and its budget apply.
         if state == .starting {
+            if Self.startupTimedOut(startedAt: startedAt, now: Date(), timeoutSeconds: Self.startupTimeoutSeconds) {
+                handleStartupTimeout()
+            }
             onStateChange?()
             return
         }
@@ -573,9 +613,84 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
         if consecutiveHealthFailures >= 3, config.autoRestart {
             logs.note("health check failed \(consecutiveHealthFailures)x, restarting")
             consecutiveHealthFailures = 0
-            stop(then: { [weak self] in self?.handleCrashRestart(reason: "unhealthy") })
+            let reason = startupTimeoutMessage ?? "unhealthy"
+            stop(then: { [weak self] in self?.handleCrashRestart(reason: reason) })
         }
         onStateChange?()
+    }
+
+    // MARK: - Startup timeout
+
+    /// How long a live process may stay in `.starting` without answering its
+    /// health check before Portly reports it.
+    static let startupTimeoutSeconds = 120
+
+    static func startupTimedOut(startedAt: Date?, now: Date, timeoutSeconds: Int) -> Bool {
+        guard let startedAt else { return false }
+        return now.timeIntervalSince(startedAt) >= TimeInterval(timeoutSeconds)
+    }
+
+    /// Explains why a server is stuck starting. `otherPorts` lists ports the
+    /// process tree listens on instead, when known.
+    static func startupTimeoutDescription(
+        port: Int?,
+        healthURL: String?,
+        timeoutSeconds: Int,
+        otherPorts: [Int] = []
+    ) -> String {
+        guard let port else {
+            let target = healthURL.map { $0.isEmpty ? "health check" : "health check \($0)" } ?? "health check"
+            return "\(target) still failing after \(timeoutSeconds)s"
+        }
+        var message = "no listener on port \(port) after \(timeoutSeconds)s"
+        if !otherPorts.isEmpty {
+            let list = otherPorts.map(String.init).joined(separator: ", ")
+            message += "; the process listens on \(list) instead (does the command honor PORT?)"
+        }
+        return message
+    }
+
+    private func handleStartupTimeout() {
+        let seconds = Self.startupTimeoutSeconds
+        let message = Self.startupTimeoutDescription(
+            port: config.port,
+            healthURL: config.healthURL,
+            timeoutSeconds: seconds
+        )
+        startupTimeoutMessage = message
+        lastError = message
+        logs.note("startup timeout: \(message)")
+        terminal?.feed(text: "\r\n\u{1B}[33m[portly] \(message)\u{1B}[0m\r\n")
+        // The process keeps running: it may be serving on another port. The
+        // unhealthy state hands it to the existing restart policy.
+        setState(.unhealthy)
+
+        // Name the ports the process tree listens on instead. One lsof call,
+        // once per timeout, off the main thread.
+        guard let port = config.port else { return }
+        var pids = Set(processMetrics?.processes.map(\.pid) ?? [])
+        if let pid { pids.insert(pid) }
+        guard !pids.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let listening = PortInspector.listenerPortsByPID()
+            let others = pids.reduce(into: Set<Int>()) { $0.formUnion(listening[$1] ?? []) }
+                .subtracting([port])
+                .sorted()
+            guard !others.isEmpty else { return }
+            let detailed = Self.startupTimeoutDescription(
+                port: port,
+                healthURL: nil,
+                timeoutSeconds: seconds,
+                otherPorts: others
+            )
+            DispatchQueue.main.async {
+                guard let self, self.startupTimeoutMessage == message else { return }
+                self.startupTimeoutMessage = detailed
+                if self.lastError == message { self.lastError = detailed }
+                self.logs.note("startup timeout: \(detailed)")
+                self.onStateChange?()
+            }
+        }
     }
 
     // MARK: - Restart policy
@@ -731,6 +846,9 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
     // MARK: - Logs
 
     func logTail(_ count: Int) -> [String] { logs.tail(count) }
+
+    /// Deletes this runtime's log files. Only for temporary jobs being pruned.
+    func removeLogFiles() { logs.removeFiles() }
 
     func clearTerminal() {
         DispatchQueue.main.async { [weak self] in

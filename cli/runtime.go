@@ -5,6 +5,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -53,6 +55,10 @@ type serverRuntime struct {
 	timeoutTimer    *time.Timer
 	restartTimer    *time.Timer
 	healthStop      chan struct{}
+
+	// startupTimeoutMsg is set when the process never became healthy within
+	// defaultStartupTimeout, and cleared on the next healthy probe or spawn.
+	startupTimeoutMsg string
 }
 
 func newRuntime(cfg ServerConfig, project Project, settings PortlyConfig) *serverRuntime {
@@ -214,10 +220,12 @@ func (r *serverRuntime) jobStatus() *TemporaryJobStatus {
 	}
 	state := JobRunning
 	switch {
-	case r.timedOut:
-		state = JobTimedOut
+	// Still running between the timeout's SIGTERM and the exit: `portly wait`
+	// must not return 124 while the process group is alive.
 	case r.state.isActive():
 		state = JobRunning
+	case r.timedOut:
+		state = JobTimedOut
 	case r.state == StateFailed || (r.lastExitCode != nil && *r.lastExitCode != 0):
 		state = JobFailed
 	case r.stoppedByUser:
@@ -241,6 +249,12 @@ func (r *serverRuntime) jobStatus() *TemporaryJobStatus {
 		ExitCode:       r.lastExitCode,
 		Error:          r.lastError,
 	}
+}
+
+// temporaryFinishedLocked is true once a temporary job's process has exited
+// and its result (exit code, timed out, stopped) is final.
+func (r *serverRuntime) temporaryFinishedLocked() bool {
+	return r.timeoutSeconds != nil && !r.finishedAt.IsZero() && r.child == nil && !r.state.isActive()
 }
 
 func (r *serverRuntime) start() {
@@ -294,6 +308,16 @@ func (r *serverRuntime) restartForMemory(footprint, limit uint64) {
 
 func (r *serverRuntime) stop(then func()) {
 	r.mu.Lock()
+	if r.temporaryFinishedLocked() {
+		// Stop All must not rewrite a finished job's result: a success
+		// would become "stopped" and `portly wait` would exit 130.
+		r.takeoverPending = false
+		r.mu.Unlock()
+		if then != nil {
+			then()
+		}
+		return
+	}
 	if r.timeoutSeconds != nil && !r.timedOut {
 		r.stoppedByUser = true
 	}
@@ -338,6 +362,7 @@ func (r *serverRuntime) spawn() {
 	r.mu.Lock()
 	r.setStateLocked(StateStarting)
 	r.lastError = nil
+	r.startupTimeoutMsg = ""
 	r.idleStoppedAt = time.Time{}
 	r.healthy = false
 	r.healthFails = 0
@@ -516,24 +541,34 @@ func (r *serverRuntime) scheduleTimeoutLocked() {
 		return
 	}
 	seconds := *r.timeoutSeconds
-	r.deadline = time.Now().Add(time.Duration(seconds) * time.Second)
+	// Round(0) drops the monotonic reading so comparisons use wall time,
+	// which keeps counting while the machine sleeps.
+	r.deadline = time.Now().Add(time.Duration(seconds) * time.Second).Round(0)
 	if r.timeoutTimer != nil {
 		r.timeoutTimer.Stop()
 	}
 	r.timeoutTimer = time.AfterFunc(time.Duration(seconds)*time.Second, func() {
-		r.mu.Lock()
-		running := r.state.isActive()
-		if running {
-			r.timedOut = true
-			msg := "Timed out after " + displayTimeout(seconds)
-			r.lastError = &msg
-			r.logs.note(msg)
-		}
-		r.mu.Unlock()
-		if running {
-			r.stop(nil)
-		}
+		r.expireTemporary(time.Now(), true)
 	})
+}
+
+// expireTemporary stops a running temporary job once its wall-clock deadline
+// has passed. Go timers run on the monotonic clock, which pauses during
+// sleep, so the metrics loop also calls this (force=false) to catch deadlines
+// that passed while the machine was asleep.
+func (r *serverRuntime) expireTemporary(now time.Time, force bool) {
+	r.mu.Lock()
+	if r.timeoutSeconds == nil || r.timedOut || r.deadline.IsZero() || !r.state.isActive() ||
+		(!force && now.Round(0).Before(r.deadline)) {
+		r.mu.Unlock()
+		return
+	}
+	r.timedOut = true
+	msg := "Timed out after " + displayTimeout(*r.timeoutSeconds)
+	r.lastError = &msg
+	r.logs.note(msg)
+	r.mu.Unlock()
+	r.stop(nil)
 }
 
 func (r *serverRuntime) startHealthLocked() {
@@ -593,6 +628,12 @@ func (r *serverRuntime) runHealth(interval time.Duration) {
 	if ok {
 		r.healthFails = 0
 		r.lastHealthyAt = time.Now()
+		if r.startupTimeoutMsg != "" {
+			if r.lastError != nil && *r.lastError == r.startupTimeoutMsg {
+				r.lastError = nil
+			}
+			r.startupTimeoutMsg = ""
+		}
 		if r.state != StateRunning {
 			r.setStateLocked(StateRunning)
 		} else {
@@ -601,6 +642,17 @@ func (r *serverRuntime) runHealth(interval time.Duration) {
 		return
 	}
 	if r.state == StateStarting {
+		// Grace period: a starting server has not bound its port yet. Past
+		// the startup timeout (for example Vite ignoring PORT), surface it as
+		// unhealthy so the regular restart policy and its budget apply.
+		if startupTimedOut(r.startedAt, time.Now(), defaultStartupTimeout) {
+			msg := startupTimeoutMessage(cfg.Port, cfg.HealthURL, defaultStartupTimeout, nil)
+			r.startupTimeoutMsg = msg
+			r.lastError = &msg
+			r.logs.note("startup timeout: " + msg)
+			r.setStateLocked(StateUnhealthy)
+			return
+		}
 		r.notify()
 		return
 	}
@@ -611,12 +663,46 @@ func (r *serverRuntime) runHealth(interval time.Duration) {
 	if r.healthFails >= 3 && r.config.AutoRestart {
 		r.logs.note(fmt.Sprintf("health check failed %dx, restarting", r.healthFails))
 		r.healthFails = 0
+		reason := "unhealthy"
+		if r.startupTimeoutMsg != "" {
+			reason = r.startupTimeoutMsg
+		}
 		r.mu.Unlock()
-		r.stop(func() { r.handleCrashRestart("unhealthy") })
+		r.stop(func() { r.handleCrashRestart(reason) })
 		r.mu.Lock()
 	} else {
 		r.notify()
 	}
+}
+
+// defaultStartupTimeout bounds the "starting" state: a live process that never
+// answers its health check within it is reported as unhealthy.
+const defaultStartupTimeout = 120 * time.Second
+
+func startupTimedOut(startedAt, now time.Time, timeout time.Duration) bool {
+	return !startedAt.IsZero() && now.Sub(startedAt) >= timeout
+}
+
+// startupTimeoutMessage explains why a server is stuck starting. otherPorts
+// lists ports the process tree listens on instead, when known.
+func startupTimeoutMessage(port *int, healthURL *string, timeout time.Duration, otherPorts []int) string {
+	after := fmt.Sprintf("%ds", int(timeout.Seconds()))
+	if port == nil {
+		target := "health check"
+		if healthURL != nil && *healthURL != "" {
+			target = "health check " + *healthURL
+		}
+		return fmt.Sprintf("%s still failing after %s", target, after)
+	}
+	msg := fmt.Sprintf("no listener on port %d after %s", *port, after)
+	if len(otherPorts) > 0 {
+		list := make([]string, len(otherPorts))
+		for i, p := range otherPorts {
+			list[i] = strconv.Itoa(p)
+		}
+		msg += fmt.Sprintf("; the process listens on %s instead (does the command honor PORT?)", strings.Join(list, ", "))
+	}
+	return msg
 }
 
 func (r *serverRuntime) takeOverPort() bool {

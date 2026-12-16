@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -131,6 +132,59 @@ func (s *logStore) rotate() {
 	_ = os.Rename(path, previous)
 	s.bytesWritten = 0
 	s.openFile()
+}
+
+// removeFiles closes the log and deletes it with its rotated copy. Used when
+// a temporary job is pruned, so finished jobs do not pile up on disk.
+func (s *logStore) removeFiles() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+	s.bytesWritten = 0
+	path := logFile(s.serverID)
+	_ = os.Remove(path)
+	_ = os.Remove(strings.TrimSuffix(path, ".log") + ".1.log")
+}
+
+// temporaryLogServerID returns the job id for a temporary job log file name
+// (tmp_ab12cd34.log or its rotated tmp_ab12cd34.1.log), or "" otherwise.
+func temporaryLogServerID(name string) string {
+	if !strings.HasPrefix(name, "tmp_") || !strings.HasSuffix(name, ".log") {
+		return ""
+	}
+	id := strings.TrimSuffix(name, ".log")
+	return strings.TrimSuffix(id, ".1")
+}
+
+// sweepTemporaryLogs deletes temporary job logs older than maxAge whose job is
+// not live. Temporary jobs never survive a restart, so their logs would
+// otherwise stay on disk forever.
+func sweepTemporaryLogs(dir string, maxAge time.Duration, live map[string]bool, now time.Time) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		id := temporaryLogServerID(entry.Name())
+		if id == "" || live[id] {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || now.Sub(info.ModTime()) < maxAge {
+			continue
+		}
+		if os.Remove(filepath.Join(dir, entry.Name())) == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 func indexByte(b []byte, c byte) int {

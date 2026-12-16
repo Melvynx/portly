@@ -237,8 +237,8 @@ struct TargetOptions: ParsableArguments {
     var project: String?
 }
 
-private func runAction(_ path: String, _ target: TargetOptions, _ options: GlobalOptions) {
-    let body = PortlyAPI.TargetRequest(server: target.server, project: target.project)
+private func runAction(_ path: String, _ target: TargetOptions, _ options: GlobalOptions, all: Bool = false) {
+    let body = PortlyAPI.TargetRequest(server: target.server, project: target.project, all: all ? true : nil)
     do {
         let response = try client(options).post(path, body, as: PortlyAPI.ActionResponse.self)
         emit(response, json: options.json) { $0.message }
@@ -272,7 +272,7 @@ struct Stop: ParsableCommand {
         guard all || target.server != nil || target.project != nil else {
             fail("Pass a server name, --project <name>, or --all.")
         }
-        runAction("stop", target, options)
+        runAction("stop", target, options, all: all)
     }
 }
 

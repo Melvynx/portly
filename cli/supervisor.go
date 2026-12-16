@@ -52,9 +52,14 @@ func newSupervisor(store *configStore, apiPort int) *supervisor {
 		s.mu.Unlock()
 	}
 	store.startWatching()
+	// No temporary job survives a restart, so older logs belong to nobody.
+	go sweepTemporaryLogs(logsDir(), temporaryLogRetention, nil, time.Now())
 	go s.metricsLoop()
 	return s
 }
+
+// temporaryLogRetention is how long an orphaned temporary job log is kept.
+const temporaryLogRetention = 24 * time.Hour
 
 func (s *supervisor) settings() PortlyConfig { return s.store.current() }
 
@@ -115,6 +120,7 @@ func (s *supervisor) scheduleTemporaryCleanup(id string) {
 			return
 		}
 		delete(s.runtimes, id)
+		rt.logs.removeFiles()
 		filtered := s.temporaryIDs[:0]
 		for _, tid := range s.temporaryIDs {
 			if tid != id {
@@ -196,6 +202,7 @@ func (s *supervisor) refreshMetrics() {
 	}
 	now := time.Now()
 	for _, rt := range s.runtimes {
+		rt.expireTemporary(now, false)
 		rt.stopIfIdle(now)
 	}
 }
@@ -246,19 +253,25 @@ func (s *supervisor) status() PortlyStatus {
 	}
 }
 
-func (s *supervisor) resolveRuntime(query string) *serverRuntime {
+// resolveRuntime returns (nil, nil) when nothing matches and an
+// *ambiguousServerError when a bare name matches several configured servers.
+func (s *supervisor) resolveRuntime(query string) (*serverRuntime, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.resolveRuntimeLocked(query)
 }
 
-func (s *supervisor) resolveRuntimeLocked(query string) *serverRuntime {
+func (s *supervisor) resolveRuntimeLocked(query string) (*serverRuntime, error) {
 	cfg := s.store.current()
-	if hit := cfg.resolveServer(query); hit != nil {
-		return s.runtimes[hit.Server.ID]
+	hit, err := cfg.resolveServer(query)
+	if err != nil {
+		return nil, err
+	}
+	if hit != nil {
+		return s.runtimes[hit.Server.ID], nil
 	}
 	if rt := s.runtimes[query]; rt != nil {
-		return rt
+		return rt, nil
 	}
 	normalized := query
 	if parts := strings.SplitN(query, "/", 2); len(parts) == 2 {
@@ -267,10 +280,10 @@ func (s *supervisor) resolveRuntimeLocked(query string) *serverRuntime {
 	for _, id := range s.temporaryIDs {
 		rt := s.runtimes[id]
 		if rt != nil && strings.EqualFold(rt.config.Name, normalized) {
-			return rt
+			return rt, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (s *supervisor) resolveProject(query string) *Project {
@@ -366,7 +379,7 @@ func (s *supervisor) terminateEverything() {
 	}
 }
 
-func (s *supervisor) addProject(name, root string, icon, color *string, mode MemoryLimitMode, bytes *uint64) Project {
+func (s *supervisor) addProject(name, root string, icon, color *string, mode MemoryLimitMode, bytes *uint64) (Project, error) {
 	project := newProject(name, root)
 	if icon != nil && *icon != "" {
 		project.Icon = *icon
@@ -384,18 +397,18 @@ func (s *supervisor) addProject(name, root string, icon, color *string, mode Mem
 	if mode == MemoryCustom {
 		project.MemoryLimitBytes = bytes
 	}
-	s.store.mutate(func(cfg *PortlyConfig) {
+	err := s.store.mutate(func(cfg *PortlyConfig) {
 		cfg.Projects = append(cfg.Projects, project)
 	})
 	s.mu.Lock()
 	s.syncRuntimes()
 	s.mu.Unlock()
-	return project
+	return project, err
 }
 
-func (s *supervisor) removeProject(id string) {
+func (s *supervisor) removeProject(id string) error {
 	s.stopProject(id)
-	s.store.mutate(func(cfg *PortlyConfig) {
+	err := s.store.mutate(func(cfg *PortlyConfig) {
 		filtered := cfg.Projects[:0]
 		for _, p := range cfg.Projects {
 			if p.ID != id {
@@ -407,10 +420,11 @@ func (s *supervisor) removeProject(id string) {
 	s.mu.Lock()
 	s.syncRuntimes()
 	s.mu.Unlock()
+	return err
 }
 
-func (s *supervisor) addServer(projectID string, server ServerConfig) {
-	s.store.mutate(func(cfg *PortlyConfig) {
+func (s *supervisor) addServer(projectID string, server ServerConfig) error {
+	err := s.store.mutate(func(cfg *PortlyConfig) {
 		for i := range cfg.Projects {
 			if cfg.Projects[i].ID == projectID {
 				cfg.Projects[i].Servers = append(cfg.Projects[i].Servers, server)
@@ -421,10 +435,11 @@ func (s *supervisor) addServer(projectID string, server ServerConfig) {
 	s.mu.Lock()
 	s.syncRuntimes()
 	s.mu.Unlock()
+	return err
 }
 
-func (s *supervisor) updateServer(server ServerConfig) {
-	s.store.mutate(func(cfg *PortlyConfig) {
+func (s *supervisor) updateServer(server ServerConfig) error {
+	err := s.store.mutate(func(cfg *PortlyConfig) {
 		for i := range cfg.Projects {
 			for j := range cfg.Projects[i].Servers {
 				if cfg.Projects[i].Servers[j].ID == server.ID {
@@ -437,9 +452,10 @@ func (s *supervisor) updateServer(server ServerConfig) {
 	s.mu.Lock()
 	s.syncRuntimes()
 	s.mu.Unlock()
+	return err
 }
 
-func (s *supervisor) removeServer(id string) {
+func (s *supervisor) removeServer(id string) error {
 	s.mu.Lock()
 	isTemp := false
 	for _, tid := range s.temporaryIDs {
@@ -453,15 +469,15 @@ func (s *supervisor) removeServer(id string) {
 	if isTemp {
 		if rt != nil && rt.isRunning() {
 			rt.stop(func() { s.dropTemporary(id) })
-			return
+			return nil
 		}
 		s.dropTemporary(id)
-		return
+		return nil
 	}
 	if rt != nil {
 		rt.stop(nil)
 	}
-	s.store.mutate(func(cfg *PortlyConfig) {
+	err := s.store.mutate(func(cfg *PortlyConfig) {
 		for i := range cfg.Projects {
 			filtered := cfg.Projects[i].Servers[:0]
 			for _, srv := range cfg.Projects[i].Servers {
@@ -475,11 +491,15 @@ func (s *supervisor) removeServer(id string) {
 	s.mu.Lock()
 	s.syncRuntimes()
 	s.mu.Unlock()
+	return err
 }
 
 func (s *supervisor) dropTemporary(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if rt := s.runtimes[id]; rt != nil {
+		rt.logs.removeFiles()
+	}
 	delete(s.runtimes, id)
 	filtered := s.temporaryIDs[:0]
 	for _, tid := range s.temporaryIDs {
@@ -560,14 +580,14 @@ func (s *supervisor) uniqueTemporaryName(name string) string {
 	}
 }
 
-func (s *supervisor) updateGlobalMemoryLimit(bytes *uint64) {
+func (s *supervisor) updateGlobalMemoryLimit(bytes *uint64) error {
 	s.guard.resetAll()
-	s.store.mutate(func(cfg *PortlyConfig) { cfg.GlobalMemoryLimitBytes = bytes })
+	return s.store.mutate(func(cfg *PortlyConfig) { cfg.GlobalMemoryLimitBytes = bytes })
 }
 
-func (s *supervisor) updateProjectMemoryLimit(projectID string, mode MemoryLimitMode, bytes *uint64) {
+func (s *supervisor) updateProjectMemoryLimit(projectID string, mode MemoryLimitMode, bytes *uint64) error {
 	s.guard.reset(projectID)
-	s.store.mutate(func(cfg *PortlyConfig) {
+	return s.store.mutate(func(cfg *PortlyConfig) {
 		for i := range cfg.Projects {
 			if cfg.Projects[i].ID == projectID {
 				cfg.Projects[i].MemoryLimitMode = mode
@@ -582,8 +602,8 @@ func (s *supervisor) updateProjectMemoryLimit(projectID string, mode MemoryLimit
 	})
 }
 
-func (s *supervisor) updateGlobalIdleTimeout(seconds *int) {
-	s.store.mutate(func(cfg *PortlyConfig) {
+func (s *supervisor) updateGlobalIdleTimeout(seconds *int) error {
+	err := s.store.mutate(func(cfg *PortlyConfig) {
 		if seconds == nil || *seconds <= 0 {
 			cfg.IdleTimeoutSeconds = nil
 		} else {
@@ -594,10 +614,11 @@ func (s *supervisor) updateGlobalIdleTimeout(seconds *int) {
 	s.mu.Lock()
 	s.syncRuntimes()
 	s.mu.Unlock()
+	return err
 }
 
-func (s *supervisor) updateServerIdleTimeout(serverID string, seconds *int) {
-	s.store.mutate(func(cfg *PortlyConfig) {
+func (s *supervisor) updateServerIdleTimeout(serverID string, seconds *int) error {
+	err := s.store.mutate(func(cfg *PortlyConfig) {
 		for i := range cfg.Projects {
 			for j := range cfg.Projects[i].Servers {
 				if cfg.Projects[i].Servers[j].ID == serverID {
@@ -610,6 +631,7 @@ func (s *supervisor) updateServerIdleTimeout(serverID string, seconds *int) {
 	s.mu.Lock()
 	s.syncRuntimes()
 	s.mu.Unlock()
+	return err
 }
 
 func (s *supervisor) serverConfiguredOn(port int, excluding string) *resolvedServer {
@@ -629,7 +651,9 @@ func (s *supervisor) serverConfiguredOn(port int, excluding string) *resolvedSer
 			continue
 		}
 		rt := s.runtimes[id]
-		if rt != nil && rt.config.Port != nil && *rt.config.Port == port {
+		// A finished job is kept for an hour so `portly wait` can read its
+		// result, but it no longer holds the port: only live jobs conflict.
+		if rt != nil && rt.config.Port != nil && *rt.config.Port == port && rt.isRunning() {
 			p := &Project{ID: temporaryProjectID, Name: "Temporary", Root: rt.workingDirectory()}
 			return &resolvedServer{Project: p, Server: &rt.config}
 		}
@@ -640,6 +664,8 @@ func (s *supervisor) serverConfiguredOn(port int, excluding string) *resolvedSer
 func (s *supervisor) nextAvailablePort(start int, excluding string) int {
 	if start < 1 {
 		start = 1
+	} else if start > 65535 {
+		start = 3000
 	}
 	for port := start; port <= 65535; port++ {
 		if s.serverConfiguredOn(port, excluding) == nil && occupantOf(port) == nil {

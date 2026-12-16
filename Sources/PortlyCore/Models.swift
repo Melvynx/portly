@@ -293,7 +293,9 @@ public struct PortlyConfig: Codable {
 
     /// Resolves a user-supplied identifier to a server: exact id, or a
     /// case-insensitive name match, optionally qualified as "project/server".
-    public func resolveServer(_ query: String) -> (project: Project, server: ServerConfig)? {
+    /// A bare name shared by several servers throws `AmbiguousServerError`
+    /// instead of silently picking the first one.
+    public func resolveServer(_ query: String) throws -> (project: Project, server: ServerConfig)? {
         if let hit = server(id: query) { return hit }
         let parts = query.split(separator: "/", maxSplits: 1).map(String.init)
         if parts.count == 2 {
@@ -303,17 +305,37 @@ public struct PortlyConfig: Codable {
             }
             return nil
         }
+        var matches: [(project: Project, server: ServerConfig)] = []
         for p in projects {
-            if let s = p.servers.first(where: { $0.name.caseInsensitiveCompare(query) == .orderedSame }) {
-                return (p, s)
+            for s in p.servers where s.name.caseInsensitiveCompare(query) == .orderedSame {
+                matches.append((p, s))
             }
         }
-        return nil
+        if matches.count > 1 {
+            throw AmbiguousServerError(query: query, candidates: matches.map { "\($0.project.name)/\($0.server.name)" })
+        }
+        return matches.first
     }
 
     public func resolveProject(_ query: String) -> Project? {
         if let p = project(id: query) { return p }
         return projects.first { $0.name.caseInsensitiveCompare(query) == .orderedSame }
+    }
+}
+
+/// A bare server name matched several servers; the caller must say which one.
+public struct AmbiguousServerError: LocalizedError, Equatable {
+    public let query: String
+    /// Every match, as "project/server", in config order.
+    public let candidates: [String]
+
+    public init(query: String, candidates: [String]) {
+        self.query = query
+        self.candidates = candidates
+    }
+
+    public var errorDescription: String? {
+        "ambiguous server '\(query)': matches \(candidates.joined(separator: ", ")) — use project/server"
     }
 }
 

@@ -69,6 +69,11 @@ final class Supervisor: ObservableObject {
         }
         store.startWatching()
         startMetricsTimer()
+        // No temporary job survives a relaunch, so older logs belong to nobody.
+        let liveTemporaryIDs = Set(temporaryRuntimeIDs)
+        DispatchQueue.global(qos: .utility).async {
+            LogStore.sweepTemporaryLogs(olderThan: Supervisor.temporaryLogSweepAge, excluding: liveTemporaryIDs)
+        }
     }
 
     // MARK: - Runtime bookkeeping
@@ -147,7 +152,8 @@ final class Supervisor: ObservableObject {
         guard let runtimeID, let completedAt = runtimes[runtimeID]?.temporaryFinishedAt else { return }
         // Keep completed jobs long enough for a detached agent to call
         // `portly wait <id>` and inspect logs/result after a fast command exits.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3_600) { [weak self] in
+        // Wall clock, so the retention keeps counting while the Mac sleeps.
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + Supervisor.temporaryRetentionSeconds) { [weak self] in
             guard let self,
                   self.temporaryRuntimeIDs.contains(runtimeID),
                   let runtime = self.runtimes[runtimeID],
@@ -155,9 +161,15 @@ final class Supervisor: ObservableObject {
                   runtime.temporaryFinishedAt == completedAt else { return }
             self.runtimes.removeValue(forKey: runtimeID)
             self.temporaryRuntimeIDs.removeAll { $0 == runtimeID }
+            runtime.removeLogFiles()
             self.bump()
         }
     }
+
+    /// How long a finished temporary job (and its log) stays inspectable.
+    static let temporaryRetentionSeconds: TimeInterval = 3_600
+    /// Orphaned temporary job logs older than this are deleted at launch.
+    static let temporaryLogSweepAge: TimeInterval = 24 * 3_600
 
     private func startMetricsTimer() {
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
@@ -206,7 +218,10 @@ final class Supervisor: ObservableObject {
                 }
                 self.recordResourceHistory(samples: sample.managedByRoot, targets: targets)
                 self.evaluateMemoryLimits(samples: sample.managedByRoot, targets: targets)
-                self.runtimes.values.forEach { $0.stopIfIdle() }
+                self.runtimes.values.forEach {
+                    $0.expireTemporaryJob()
+                    $0.stopIfIdle()
+                }
                 self.bump()
             }
         }
@@ -648,7 +663,7 @@ final class Supervisor: ObservableObject {
     }
 
     private func removeTemporaryRuntime(id: String) {
-        runtimes.removeValue(forKey: id)
+        runtimes.removeValue(forKey: id)?.removeLogFiles()
         temporaryRuntimeIDs.removeAll { $0 == id }
         bump()
     }
@@ -676,8 +691,9 @@ final class Supervisor: ObservableObject {
 
     // MARK: - Resolution helpers (shared by the API and the UI)
 
-    func resolveServer(_ query: String) -> ServerRuntime? {
-        if let hit = store.config.resolveServer(query) { return runtimes[hit.server.id] }
+    /// Throws `AmbiguousServerError` when a bare name matches several servers.
+    func resolveServer(_ query: String) throws -> ServerRuntime? {
+        if let hit = try store.config.resolveServer(query) { return runtimes[hit.server.id] }
         if let runtime = temporaryRuntimes.first(where: { $0.id == query }) { return runtime }
         let normalized = query.split(separator: "/", maxSplits: 1).last.map(String.init) ?? query
         return temporaryRuntimes.first {
@@ -689,6 +705,12 @@ final class Supervisor: ObservableObject {
         store.config.resolveProject(query)
     }
 
+    /// The last config save that failed (unreadable config.json, disk error),
+    /// kept until cleared so the API can answer with an error instead of ok.
+    var configSaveError: Error? { store.lastSaveError }
+
+    func clearConfigSaveError() { store.clearSaveError() }
+
     func project(containing serverID: String) -> Project? {
         store.config.projects.first { $0.servers.contains { $0.id == serverID } }
     }
@@ -699,8 +721,10 @@ final class Supervisor: ObservableObject {
                 return (project, server)
             }
         }
+        // A finished job is kept for an hour so `portly wait` can read its
+        // result, but it no longer holds the port: only live jobs conflict.
         if let runtime = temporaryRuntimes.first(where: {
-            $0.id != serverID && $0.config.port == port
+            $0.id != serverID && $0.config.port == port && $0.isRunning
         }) {
             return (
                 Project(
@@ -718,12 +742,19 @@ final class Supervisor: ObservableObject {
     }
 
     func nextAvailablePort(startingAt start: Int = 3000, excluding serverID: String? = nil) -> Int {
-        for port in max(1, start)...65_535 {
-            if server(configuredOn: port, excluding: serverID) == nil, PortInspector.occupant(of: port) == nil {
-                return port
-            }
+        Supervisor.firstAvailablePort(startingAt: start) { port in
+            server(configuredOn: port, excluding: serverID) == nil && PortInspector.occupant(of: port) == nil
         }
-        return start
+    }
+
+    /// Scans upward from `start`, wrapping to 3000 when `start` is past the last
+    /// port. A literal `start...65_535` range traps when `start > 65_535`.
+    static func firstAvailablePort(startingAt start: Int, isAvailable: (Int) -> Bool) -> Int {
+        let lower = PortValidation.isValid(start) ? start : (start < 1 ? 1 : 3000)
+        for port in lower...PortValidation.range.upperBound where isAvailable(port) {
+            return port
+        }
+        return lower
     }
 
     // MARK: - Ports
