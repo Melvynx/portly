@@ -1,1 +1,1 @@
-public let portlyVersion = "0.1.14"
+public let portlyVersion = "0.1.15"
