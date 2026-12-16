@@ -47,7 +47,7 @@ sudo install -m 755 portly /usr/local/bin/portly
 # or: GOOS=linux GOARCH=amd64 go build -o portly .
 ```
 
-The command surface matches macOS (`status`, `temp`, `wait`, `add-project`, `add-server`, `start`/`stop`/`restart`, `logs`, `take-over`, `memory-limit`, `forever`, …). `open` succeeds with a no-UI message. `forever` manages a systemd user unit (`portly forever enable|status|disable`); it fails clearly when `systemctl --user` is unavailable instead of writing a LaunchAgent.
+The command surface matches macOS (`status`, `ensure`, `events`, `doctor`, `temp`, `wait`, `add-project`, `add-server`, `start`/`stop`/`restart`, `logs`, `take-over`, `memory-limit`, `forever`, …). `open` succeeds with a no-UI message. `forever` manages a systemd user unit (`portly forever enable|status|disable`); it fails clearly when `systemctl --user` is unavailable instead of writing a LaunchAgent.
 
 Do not run the macOS app and this daemon on the same host: they both claim `127.0.0.1:7737`. Config and logs stay at `~/.config/portly/`.
 
@@ -69,10 +69,29 @@ The release script builds a universal Apple silicon and Intel binary from the pu
 
 Every CLI command launches Portly automatically when it is closed. `status` is compact by default: it shows only active servers and problems. Use `--details` for the full human inventory and `--json` for complete machine-readable data.
 
+The agent loop is short: see what exists for the current folder, make sure its server is up, read only the useful logs.
+
 ```bash
-portly status
+portly status --here                     # servers of the project containing this folder
+portly status --problems                 # failed, unhealthy, crash-looping, slow or missing directory
+portly status --project codelynx --json
+portly status --server codelynx/web
+
+portly ensure --json                     # reuse or start this folder's server, wait, print its URL
+portly ensure web --path ~/Developer/projects/codelynx.dev-v2 --timeout 120
+portly start codelynx/web --wait --timeout 120
+
+portly logs codelynx/web --errors --since-restart
+portly logs codelynx/web --since 5m --grep prisma
+portly logs codelynx/web --follow --jsonl
+
+portly events --server codelynx/web --until healthy --timeout 120
+portly events --follow --jsonl
+
+portly doctor
+portly doctor --json
+
 portly status --details
-portly status --json
 
 portly memory-limit 5GB
 portly memory-limit 3GB --project lumail.io
@@ -115,6 +134,12 @@ portly wait "$job_id"
 portly take-over codelynx/web --json
 portly stop --project codelynx --json
 ```
+
+`ensure` resolves the project from the current folder (or `--path`), picks the named server, the only one, or a unique `web`/`dev`, reuses it when healthy, otherwise starts it and waits up to `--timeout` seconds (default 120). It prints the URL; `--json` returns `server`, `url`, `state`, `ready`, `reused`, `startupMs`, `diagnosis` and `logTail`. It exits `0` when ready, `1` on failure with the diagnosis and the last 40 log lines, and `124` on timeout. `start --wait` applies the same wait to a known server. Each server's `diagnosis` in `status --json` names common causes: port drift (Vite moving to another port), `EADDRINUSE`, `Cannot find module`, or a missing environment variable.
+
+`logs` filters combine: `--lines N`, `--since 5m`, `--since-restart`, `--errors` (error lines with stack frames and context), `--grep <text>`, `--follow`, and `--json`/`--jsonl`. `events` long-polls lifecycle events (`--server`, `--follow`, `--jsonl`); `--until healthy|failed|stopped` exits `0` on that state, `1` if the server fails instead, and `124` at `--timeout`.
+
+`doctor` is a read-only configuration check. It reports missing project or server folders, projects sharing a folder, persistent servers in `/tmp`, `/var/folders` or agent scratchpads, two servers on the same port, ports held by a process outside Portly, commands not found on the login-shell `PATH` servers launch with, servers unused for 30 days, and temporary logs older than 24 hours. Each issue has a `severity` (`error`, `warning`, `info`), a `kind`, a `target`, a message and a suggested `fix` command; Portly never applies it. Output is grouped by severity and the command exits `1` when any error is found.
 
 Other commands are `temp` (`temporary`, `run-temp`), `wait`, `action`, `memory-limit` (`ram-limit`), `start`, `stop`, `restart`, `take-over` (`adopt`), `update-server`, `remove`, `port`, `kill-port`, `open`, `quit`, `forever`, and `config`. `temp` returns a job ID immediately; `wait` blocks for that ID and exits with the job's real exit code (`124` for timeout). `action` runs a configured maintenance command beside a server without restarting it. `memory-limit` shows or changes the global default and project overrides; it is off by default. `idle-timeout` (`idle`) stops a server that has printed nothing and stayed under 5% CPU for the configured duration; output that only answers Portly's own health checks does not count. It is off by default, servers inherit the global value, and `--server <project/server> off` exempts quiet workloads such as databases. An idle stop is a normal stop, so Portly does not restart the server. `take-over` stops an external listener on the configured port and relaunches the server under Portly. `forever` manages the per-user macOS LaunchAgent. Run `portly <command> --help` for exact flags. `quit` stops every managed server because the app is the supervisor.
 
@@ -195,9 +220,13 @@ The control API listens only on `127.0.0.1:7737`. It can start processes, so it 
 | Method | Route | Purpose |
 | --- | --- | --- |
 | `GET` | `/ping` | Version and availability |
-| `GET` | `/status` | Projects and live server state |
+| `GET` | `/status` | Projects and live server state (`path`, `project`, `server`, `problems` filters) |
 | `GET` | `/config` | Current configuration |
-| `GET` | `/logs?server=web&tail=200` | Recent server output |
+| `GET` | `/logs?server=web&tail=200` | Recent server output (`since`, `sinceRestart`, `errors`, `grep` filters) |
+| `GET` | `/events?server=web&after=0&wait=30` | Lifecycle events, long-polled |
+| `GET` | `/wait?server=web&timeout=120` | Block until a server is healthy, failed or timed out |
+| `POST` | `/ensure` | Reuse or start a folder's server and wait until healthy (`{"path", "server"?, "timeout"?}`) |
+| `GET` | `/doctor` | Read-only configuration check with suggested fixes |
 | `GET` | `/temporary/status?id=tmp_1234` | Temporary job state, deadline and exit code |
 | `GET` | `/ports?port=5173` | Process occupying a port |
 | `POST` | `/start`, `/stop`, `/restart` | Act on a server or project |

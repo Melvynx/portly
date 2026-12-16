@@ -9,8 +9,14 @@ final class LogStore {
     private var maxLines: Int
     private var maxBytes: Int
     private let queue: DispatchQueue
+    /// Called on the log queue with every sanitized line, for startup
+    /// diagnosis. Set once, right after init.
+    var onLine: ((String) -> Void)?
 
-    private var lines: [String] = []
+    private var entries: [LogEntry] = []
+    /// Sequence number of the newest entry. Never reset by `clear()`, so a
+    /// follower's cursor stays valid.
+    private var lastSeq = 0
     /// Kept as scalars, not Characters: Swift folds "\r\n" into a single
     /// grapheme cluster, so a Character-level search for "\n" never matches a
     /// PTY line ending.
@@ -24,6 +30,8 @@ final class LogStore {
         self.maxBytes = max(1, maxMB) * 1_000_000
         self.queue = DispatchQueue(label: "dev.portly.log.\(serverID)")
         openFile()
+        // First job on the serial queue, so history lands before new output.
+        queue.async { self.loadHistory() }
     }
 
     // MARK: - Ingest
@@ -63,23 +71,35 @@ final class LogStore {
     }
 
     private func emit(_ line: String) {
-        lines.append(line)
-        if lines.count > maxLines { lines.removeFirst(lines.count - maxLines) }
-        writeToFile(line)
+        lastSeq += 1
+        let entry = LogEntry(seq: lastSeq, time: Date(), text: line)
+        entries.append(entry)
+        trimToLimit()
+        writeToFile(entry)
+        onLine?(line)
+    }
+
+    private func trimToLimit() {
+        if entries.count > maxLines { entries.removeFirst(entries.count - maxLines) }
     }
 
     // MARK: - Read
 
     func tail(_ count: Int) -> [String] {
         queue.sync {
-            let n = min(max(1, count), lines.count)
-            return Array(lines.suffix(n))
+            let n = min(max(1, count), entries.count)
+            return entries.suffix(n).map(\.text)
         }
+    }
+
+    /// Filtered entries plus the cursor to pass as `after` next time.
+    func query(_ query: LogQuery) -> (entries: [LogEntry], nextSeq: Int) {
+        queue.sync { LogFilter.apply(entries, query: query) }
     }
 
     func clear() {
         queue.async {
-            self.lines.removeAll()
+            self.entries.removeAll()
             self.partial.removeAll()
         }
     }
@@ -88,9 +108,7 @@ final class LogStore {
         queue.async {
             self.maxLines = max(100, maxLines)
             self.maxBytes = max(1, maxMB) * 1_000_000
-            if self.lines.count > self.maxLines {
-                self.lines.removeFirst(self.lines.count - self.maxLines)
-            }
+            self.trimToLimit()
             if self.bytesWritten > self.maxBytes { self.rotate() }
         }
     }
@@ -109,10 +127,9 @@ final class LogStore {
         _ = try? handle?.seekToEnd()
     }
 
-    private func writeToFile(_ line: String) {
+    private func writeToFile(_ entry: LogEntry) {
         guard let handle else { return }
-        let stamped = "\(LogStore.timestamp()) \(line)\n"
-        guard let data = stamped.data(using: .utf8) else { return }
+        guard let data = LogFilter.fileLine(entry.text, at: entry.time).data(using: .utf8) else { return }
         try? handle.write(contentsOf: data)
         bytesWritten += data.count
         if bytesWritten > maxBytes { rotate() }
@@ -181,13 +198,45 @@ final class LogStore {
 
     // MARK: - Helpers
 
-    private static let formatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        return f
-    }()
+    /// Reloads the newest lines of the log files, so `portly logs` keeps its
+    /// history across an app relaunch. Runs on `queue`.
+    private func loadHistory() {
+        let url = PortlyPaths.logFile(forServer: serverID)
+        var loaded = LogStore.readTail(of: url, maxLines: maxLines)
+        if loaded.count < maxLines {
+            let previous = url.deletingPathExtension().appendingPathExtension("1.log")
+            loaded = LogStore.readTail(of: previous, maxLines: maxLines - loaded.count) + loaded
+        }
+        guard !loaded.isEmpty else { return }
+        // Output that raced in before the reload keeps its order after history.
+        let live = entries
+        entries = []
+        lastSeq = 0
+        for item in loaded + live.map({ ($0.time, $0.text) }) {
+            lastSeq += 1
+            entries.append(LogEntry(seq: lastSeq, time: item.0, text: item.1))
+        }
+        trimToLimit()
+    }
 
-    private static func timestamp() -> String { formatter.string(from: Date()) }
+    /// Up to `maxLines` trailing lines of a log file with their timestamps.
+    static func readTail(of url: URL, maxLines: Int) -> [(Date, String)] {
+        guard maxLines > 0,
+              let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+        let modified = attributes?[.modificationDate] as? Date ?? Date()
+        // Generous per-line budget, capped so a huge log never stalls a launch.
+        let budget = UInt64(min(maxLines * 512, 16_000_000))
+        let offset = size > budget ? size - budget : 0
+        guard (try? handle.seek(toOffset: offset)) != nil,
+              let data = try? handle.readToEnd(), !data.isEmpty else { return [] }
+        var lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
+        if offset > 0, !lines.isEmpty { lines.removeFirst() }
+        if lines.last == "" { lines.removeLast() }
+        return lines.suffix(maxLines).map { LogFilter.parseFileLine($0, fallback: modified) }
+    }
 
     /// Drops ANSI/VT escape sequences and resolves carriage returns so a
     /// progress bar collapses to its final state instead of a wall of garbage.

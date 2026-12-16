@@ -483,6 +483,12 @@ public struct ServerStatus: Codable, Identifiable, Hashable {
     public var lastActivityAt: Date?
     /// Set when the last stop came from the inactivity timeout.
     public var idleStoppedAt: Date?
+    /// Deterministic cause of a failed or stuck startup (port drift, known log
+    /// signature). Nil when nothing was recognized or the server is healthy.
+    public var diagnosis: String?
+    /// Why `status?problems=1` kept this server (failed, unhealthy, restarting,
+    /// slow start, missing directory). Nil outside that filter.
+    public var problem: String?
 
     public init(
         id: String, name: String, projectID: String, projectName: String,
@@ -494,7 +500,8 @@ public struct ServerStatus: Codable, Identifiable, Hashable {
         residentMemoryBytes: UInt64? = nil, processCount: Int? = nil,
         temporary: Bool? = nil, timeoutSeconds: Int? = nil,
         deadline: Date? = nil, finishedAt: Date? = nil, timedOut: Bool? = nil,
-        idleTimeoutSeconds: Int? = nil, lastActivityAt: Date? = nil, idleStoppedAt: Date? = nil
+        idleTimeoutSeconds: Int? = nil, lastActivityAt: Date? = nil, idleStoppedAt: Date? = nil,
+        diagnosis: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -525,6 +532,7 @@ public struct ServerStatus: Codable, Identifiable, Hashable {
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.lastActivityAt = lastActivityAt
         self.idleStoppedAt = idleStoppedAt
+        self.diagnosis = diagnosis
     }
 }
 

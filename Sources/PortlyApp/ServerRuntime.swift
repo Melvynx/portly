@@ -55,6 +55,18 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
     /// Set when the process never became healthy within the startup timeout,
     /// cleared on the next healthy probe or spawn.
     private var startupTimeoutMessage: String?
+    /// Deterministic startup cause (log signature, port drift). Cleared on
+    /// spawn and when the server turns healthy. Main-thread only.
+    private var startupDiagnosis: StartupDiagnosis?
+    /// Bumped on every spawn so late log lines or lsof results from a previous
+    /// attempt cannot diagnose the new one. Main-thread only.
+    private var launchGeneration = 0
+    private var portDriftChecked = false
+    /// First healthy probe of the current launch, for `startupMs`.
+    private(set) var readyAt: Date?
+    /// Read by the log queue: whether output lines are still matched against
+    /// startup signatures, and against which port.
+    private let diagnosticGate = DiagnosticGate()
     /// Main-thread only.
     private var idle = IdleTracker()
 
@@ -77,6 +89,15 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
             maxMB: settings.logFileMaxMB
         )
         super.init()
+        let gate = diagnosticGate
+        logs.onLine = { [weak self] line in
+            guard let snapshot = gate.snapshot(),
+                  let match = StartupDiagnostics.match(line: line, configuredPort: snapshot.port) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.launchGeneration == snapshot.generation, !self.healthy else { return }
+                self.recordDiagnosis(match)
+            }
+        }
     }
 
     // MARK: - Derived
@@ -130,9 +151,13 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
             timedOut: isTemporaryJob ? temporaryTimedOut : nil,
             idleTimeoutSeconds: idleTimeoutSeconds,
             lastActivityAt: isRunning ? idle.lastActivityAt : nil,
-            idleStoppedAt: idleStoppedAt
+            idleStoppedAt: idleStoppedAt,
+            diagnosis: diagnosis
         )
     }
+
+    /// Short actionable cause of a failed or stuck startup, when recognized.
+    var diagnosis: String? { startupDiagnosis?.message }
 
     var isTemporaryJob: Bool { temporaryTimeoutSeconds != nil }
 
@@ -314,6 +339,7 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
         let limit = MemorySize.display(limitBytes)
         let message = "memory guard: project footprint \(usage) exceeded \(limit); restarting"
         logs.note(message)
+        emitEvent(.memoryRestart, "project footprint \(usage) exceeded \(limit)")
         terminal?.feed(text: "\r\n\u{1B}[33m[portly] \(message)\u{1B}[0m\r\n")
         restart()
     }
@@ -374,8 +400,14 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
         idleStoppedAt = nil
         healthy = false
         consecutiveHealthFailures = 0
+        startupDiagnosis = nil
+        launchGeneration &+= 1
+        portDriftChecked = false
+        readyAt = nil
+        diagnosticGate.update(enabled: true, port: config.port, generation: launchGeneration)
 
         if let port = config.port, let occupant = PortInspector.occupant(of: port) {
+            startupDiagnosis = StartupDiagnostics.occupied(port: port, by: occupant.command, pid: occupant.pid)
             lastError = "Port \(port) is already used by \(occupant.command) (pid \(occupant.pid))"
             logs.note("cannot start, \(lastError!)")
             setState(.failed)
@@ -587,6 +619,9 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
         if ok {
             consecutiveHealthFailures = 0
             lastHealthyAt = Date()
+            if readyAt == nil { readyAt = lastHealthyAt }
+            startupDiagnosis = nil
+            diagnosticGate.update(enabled: false, port: config.port, generation: launchGeneration)
             if let message = startupTimeoutMessage {
                 if lastError == message { lastError = nil }
                 startupTimeoutMessage = nil
@@ -600,6 +635,11 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
         // the startup timeout (for example Vite ignoring PORT), surface it as
         // unhealthy so the regular restart policy and its budget apply.
         if state == .starting {
+            if !portDriftChecked,
+               Self.startupTimedOut(startedAt: startedAt, now: Date(), timeoutSeconds: Self.portDriftCheckSeconds) {
+                portDriftChecked = true
+                checkPortDrift()
+            }
             if Self.startupTimedOut(startedAt: startedAt, now: Date(), timeoutSeconds: Self.startupTimeoutSeconds) {
                 handleStartupTimeout()
             }
@@ -651,6 +691,7 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
     }
 
     private func handleStartupTimeout() {
+        checkPortDrift()
         let seconds = Self.startupTimeoutSeconds
         let message = Self.startupTimeoutDescription(
             port: config.port,
@@ -693,9 +734,45 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
         }
     }
 
+    // MARK: - Startup diagnosis
+
+    /// Seconds without a listener before Portly looks for the ports the
+    /// process tree opened instead, well before the startup timeout.
+    static let portDriftCheckSeconds = 12
+
+    private func recordDiagnosis(_ new: StartupDiagnosis) {
+        let combined = StartupDiagnostics.combine(startupDiagnosis, new)
+        guard combined != startupDiagnosis else { return }
+        startupDiagnosis = combined
+        logs.note("diagnosis: \(combined.message)")
+        onStateChange?()
+    }
+
+    /// One lsof call off the main thread: names the ports the process tree
+    /// listens on instead of the configured one.
+    private func checkPortDrift() {
+        guard let port = config.port else { return }
+        var pids = Set(processMetrics?.processes.map(\.pid) ?? [])
+        if let pid { pids.insert(pid) }
+        guard !pids.isEmpty else { return }
+        let generation = launchGeneration
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let listening = PortInspector.listenerPortsByPID()
+            let others = pids.reduce(into: Set<Int>()) { $0.formUnion(listening[$1] ?? []) }
+                .subtracting([port])
+                .sorted()
+            guard let drift = StartupDiagnostics.portDrift(configuredPort: port, otherPorts: others) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.launchGeneration == generation, !self.healthy else { return }
+                self.recordDiagnosis(drift)
+            }
+        }
+    }
+
     // MARK: - Restart policy
 
     private func handleCrashRestart(reason: String) {
+        emitEvent(.crashed, reason)
         guard config.autoRestart else {
             setState(.stopped)
             return
@@ -728,7 +805,9 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
 
     private func setState(_ new: ServerState) {
         guard state != new else { return }
+        let old = state
         state = new
+        emitTransition(from: old, to: new)
         if new == .stopped || new == .failed {
             healthy = false
             pid = nil
@@ -846,6 +925,64 @@ final class ServerRuntime: NSObject, ObservableObject, LocalProcessDelegate, Ter
     // MARK: - Logs
 
     func logTail(_ count: Int) -> [String] { logs.tail(count) }
+
+    func logQuery(_ query: LogQuery) -> (entries: [LogEntry], nextSeq: Int) { logs.query(query) }
+
+    // MARK: - Events
+
+    /// "project/server"; temporary jobs live in the "Temporary" project.
+    var eventServerName: String { "\(projectName)/\(config.name)" }
+
+    func emitEvent(_ type: PortlyEventType, _ message: String) {
+        EventCenter.shared.record(serverID: id, server: eventServerName, type: type, message: message)
+    }
+
+    /// Set when a stop is only the first half of a restart, so the stop is not
+    /// reported and the next start reads as `restarted`.
+    private var eventRestartPending = false
+
+    /// One event per real state change, never per health tick.
+    private func emitTransition(from old: ServerState, to new: ServerState) {
+        switch new {
+        case .starting:
+            if old == .restarting || eventRestartPending {
+                emitEvent(.restarted, restartCount > 0
+                    ? "restart \(restartCount)/\(settings.maxRestartAttempts): \(config.command)"
+                    : config.command)
+            } else {
+                emitEvent(.started, config.command)
+            }
+            eventRestartPending = false
+        case .running:
+            emitEvent(.healthy, config.url.map { "healthy at \($0)" } ?? "healthy")
+        case .unhealthy:
+            if old == .starting, let message = startupTimeoutMessage {
+                emitEvent(.startupTimeout, message)
+            } else {
+                emitEvent(.unhealthy, lastError ?? "health check failing")
+            }
+        case .restarting:
+            break // handleCrashRestart already reported the crash and its reason.
+        case .stopped:
+            if pendingStopCompletion != nil {
+                eventRestartPending = true
+            } else if isTemporaryJob, lastExitCode == 0, !temporaryStoppedByUser {
+                emitEvent(.tempSucceeded, "exited 0")
+            } else if idleStoppedAt != nil {
+                emitEvent(.idleStopped, lastError ?? "stopped while idle")
+            } else {
+                emitEvent(.stopped, lastExitCode.map { "exited (\($0))" } ?? "stopped")
+            }
+        case .failed:
+            eventRestartPending = false
+            let message = lastError ?? lastExitCode.map { "exited (\($0))" } ?? "failed"
+            if isTemporaryJob {
+                emitEvent(temporaryTimedOut ? .tempTimedOut : .tempFailed, message)
+            } else {
+                emitEvent(.failed, message)
+            }
+        }
+    }
 
     /// Deletes this runtime's log files. Only for temporary jobs being pruned.
     func removeLogFiles() { logs.removeFiles() }

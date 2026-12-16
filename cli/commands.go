@@ -90,7 +90,12 @@ func runCLI(args []string) int {
 	case "status", "list", "ls":
 		return cmdStatus(g, rest)
 	case "start":
+		if server, timeout, ok := startWaitArgs(rest); ok {
+			return cmdStartWait(g, server, timeout)
+		}
 		return cmdTarget(g, rest, "start", false)
+	case "ensure":
+		return cmdEnsure(g, rest)
 	case "stop":
 		return cmdStop(g, rest)
 	case "restart":
@@ -99,6 +104,8 @@ func runCLI(args []string) int {
 		return cmdAction(g, rest)
 	case "logs":
 		return cmdLogs(g, rest)
+	case "events":
+		return cmdEvents(g, rest)
 	case "temp", "temporary", "run-temp":
 		return cmdTemp(g, rest)
 	case "wait":
@@ -129,6 +136,8 @@ func runCLI(args []string) int {
 		return cmdForever(g, rest)
 	case "config":
 		return cmdConfig(rest)
+	case "doctor":
+		return cmdDoctor(g, rest)
 	case "daemon":
 		fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 		port := fs.Int("api-port", 0, "control API port")
@@ -158,13 +167,24 @@ func hasHelp(args []string) bool {
 func cmdStatus(g globalOpts, args []string) int {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	details := fs.Bool("details", false, "full inventory")
+	here := fs.Bool("here", false, "only the project containing the current directory")
+	project := fs.String("project", "", "only this project")
+	problems := fs.Bool("problems", false, "only servers with a problem")
+	server := fs.String("server", "", "only this server")
 	_ = parseFlexible(fs, args)
+	cwd, _ := os.Getwd()
 	c := newClient(g.APIPort)
 	var status PortlyStatus
-	if err := c.get("status", &status); err != nil {
+	if err := c.get(statusQuery(*here, cwd, *project, *problems, *server), &status); err != nil {
 		fail(err.Error())
 	}
 	emit(status, g.JSON, func() string {
+		if *problems {
+			return renderProblems(status)
+		}
+		if *here && len(status.Projects) == 0 && len(status.TemporaryServers) == 0 {
+			return "No Portly project contains " + cwd + "."
+		}
 		if *details {
 			return renderDetailed(status)
 		}
@@ -247,20 +267,7 @@ func cmdAction(g globalOpts, args []string) int {
 }
 
 func cmdLogs(g globalOpts, args []string) int {
-	fs := flag.NewFlagSet("logs", flag.ExitOnError)
-	tail := fs.Int("tail", 200, "lines")
-	fs.IntVar(tail, "t", 200, "lines")
-	_ = parseFlexible(fs, args)
-	if fs.NArg() < 1 {
-		fail("Pass a server name.")
-	}
-	escaped := url.QueryEscape(fs.Arg(0))
-	var resp logsResponse
-	if err := newClient(g.APIPort).get(fmt.Sprintf("logs?server=%s&tail=%d", escaped, *tail), &resp); err != nil {
-		fail(err.Error())
-	}
-	emit(resp, g.JSON, func() string { return strings.Join(resp.Lines, "\n") })
-	return 0
+	return cmdLogsStructured(g, args)
 }
 
 func cmdTemp(g globalOpts, args []string) int {
@@ -827,11 +834,13 @@ Usage:
 
 Commands:
   status, list, ls    Show active servers and problems
-  start               Start a server or project
+  start               Start a server or project (--wait for healthy)
+  ensure              Start the folder's server if needed, wait, print its URL
   stop                Stop a server, project, or --all
   restart             Restart a server or project
   action              Run a configured server action
-  logs                Print recent server output
+  logs                Print recent server output (--since, --errors, --grep, --follow)
+  events              Show lifecycle events, follow them, or wait (--until healthy)
   temp                Run a short-lived process
   wait                Wait for a temporary job
   add-project         Register a project folder
@@ -847,6 +856,7 @@ Commands:
   quit                Stop every server and the daemon
   forever             Manage the systemd user unit
   config              Print the config file
+  doctor              Check the configuration for problems (read-only)
   daemon              Run the headless supervisor in the foreground
 
 Use "portly <command> --help" for flags. Global flags: --json, --api-port.
@@ -863,6 +873,29 @@ func commandHelp(cmd string) string {
 			"Output answering Portly's own health checks does not count. Temporary jobs keep their own --timeout.\n" +
 			"Usage: portly idle-timeout [30m|2h|off] [--server project/server] (a server also accepts inherit)\n",
 	}
+	helps["doctor"] = "Check the configuration for problems. Read-only: each issue has a suggested fix command.\n" +
+		"Checks: missingDirectory, duplicateProjectPath, scratchpadPath, portConflict, portOccupiedByExternal,\n" +
+		"unknownCommand, unusedServers, staleTempLogs. Exits 1 when an error is found.\nUsage: portly doctor [--json]\n"
+	helps["start"] = "Start a server or a whole project.\nUsage: portly start <server> [--wait [--timeout 120]] | --project <name>\n" +
+		"With --wait, block until healthy and print the URL. Exit codes: 0 ready, 1 failed, 124 timeout.\n"
+	helps["ensure"] = "Make sure the dev server for a folder is running and healthy, then print its URL.\n" +
+		"Picks the project containing --path (default: current folder) and the server given, the only one, or a unique web/dev.\n" +
+		"Reuses a healthy server. Exit codes: 0 ready, 1 failed (diagnosis and last 40 log lines on stderr), 124 timeout.\n" +
+		"Usage: portly ensure [server] [--path DIR] [--timeout 120] [--json]\n"
+	helps["status"] = "Show active servers. --details for the full inventory. --json for machine-readable data.\n" +
+		"Filters (applied by the daemon, so --json stays small):\n" +
+		"  --here              only the project(s) containing the current directory\n" +
+		"  --project <name>    only this project\n" +
+		"  --server <target>   only this server\n" +
+		"  --problems          failed, unhealthy, crash-looping, slow to start, or missing directory\n"
+	helps["logs"] = "Print the recent output of a server.\n" +
+		"Usage: portly logs <server> [--lines N] [--since 5m] [--since-restart] [--errors] [--grep TEXT] [--follow] [--json|--jsonl]\n" +
+		"--errors keeps error lines (error, exception, ERR!, Traceback, panic, failed, ✖, ⨯) with stack frames and 2 lines of context.\n"
+	helps["events"] = "Show server lifecycle events, follow them, or wait for a state.\n" +
+		"Usage: portly events [--server <target>] [--follow] [--until healthy|failed|stopped] [--timeout 5m] [--jsonl]\n" +
+		"Types: started, healthy, unhealthy, crashed, restarted, stopped, failed, idleStopped, memoryRestart,\n" +
+		"startupTimeout, diagnosis, tempSucceeded, tempFailed, tempTimedOut.\n" +
+		"--until exits 0 once the server is in that state (at once if it already is), 1 if it fails instead, 124 at --timeout (default 5m).\n"
 	helps["idle"] = helps["idle-timeout"]
 	if h, ok := helps[cmd]; ok {
 		return h

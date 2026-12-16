@@ -9,9 +9,25 @@ Use the `portly` CLI as the primary interface. Every command launches Portly.app
 
 If `portly` is not available on `PATH`, use the onboarding-installed CLI at `$HOME/.local/bin/portly`, or the copy bundled with the app at `/Applications/Portly.app/Contents/Resources/portly-cli`.
 
-## Inspect first
+## Standard agent flow
 
-Run `portly status` for the compact active/problem view. Use `portly status --details` only when you need stopped servers, IDs, uptime, or resource metrics, and `portly status --json` when code needs structured fields. Use an exact server ID or `project/server` when names are ambiguous.
+```bash
+portly status --here                                  # servers of the project containing this folder
+portly ensure --json                                  # reuse or start it, wait until healthy, print the URL
+portly logs <project/server> --errors --since-restart # why it failed
+portly events --server <project/server> --until healthy --timeout 120   # wait after a restart
+portly doctor                                         # config problems, each with a suggested fix
+```
+
+- `ensure [server] [--path <dir>] [--timeout 120]` resolves the project from the current folder (or `--path`), picks the given server, the only one, or a unique `web`/`dev`, reuses it when healthy, otherwise starts it and waits. JSON: `server`, `url`, `state`, `ready`, `reused`, `startupMs`, `diagnosis`, `logTail`. Exit `0` ready, `1` failed (diagnosis and last 40 log lines), `124` timeout. Do not poll `status --json` in a loop.
+- `start <project/server> --wait [--timeout 120]` does the same wait for a known server.
+- `status` filters: `--here`, `--project <name>`, `--server <project/server>`, `--problems` (failed, unhealthy, crash-looping, slow or missing directory). Use `--details` only for the full inventory, `--json` only when code needs fields.
+- A server's `diagnosis` explains common failures: port drift (Vite moved to another port), `EADDRINUSE`, `Cannot find module`, missing env.
+- `logs` filters combine: `--lines N`, `--since 5m`, `--since-restart`, `--errors`, `--grep <text>`, `--follow`, `--jsonl`.
+- `events [--server <target>] [--follow] [--until healthy|failed|stopped] [--timeout N] [--jsonl]` long-polls lifecycle events; `--until` exits `0` on the state, `1` if it fails instead, `124` at the timeout.
+- `doctor [--json]` is read-only: missing folders, duplicate project paths, persistent servers in temp/scratchpad folders, port conflicts, ports held by non-Portly processes, commands missing from the launch PATH, unused servers, stale temp logs. Exit `1` on any error. Review each `fix` before running it.
+
+Always name servers `project/server`: a bare name shared by several servers is rejected with the candidates.
 
 ## Keep the project rules durable
 
@@ -33,14 +49,17 @@ The Portly installer also adds this rule, between `portly:managed-rule` markers,
 
 | Command | Purpose |
 | --- | --- |
-| `status`, `list`, `ls` | Compact active/problem view; add `--details` for the full inventory |
+| `status`, `list`, `ls` | Compact active/problem view; `--here`, `--project`, `--server`, `--problems`, `--details` |
+| `ensure` | Reuse or start the current folder's server, wait until healthy, print the URL |
+| `events` | Lifecycle events; `--follow`, or `--until healthy\|failed\|stopped` to wait |
+| `doctor` | Read-only configuration check with suggested fixes |
 | `temp`, `temporary`, `run-temp` | Run a short-lived process outside any project |
 | `wait` | Wait for a temporary job and return its real exit code |
 | `action` | Run a configured maintenance action without restarting the server |
 | `memory-limit`, `ram-limit` | Show or configure automatic project restarts by footprint |
 | `idle-timeout`, `idle` | Show or configure automatic stops for inactive servers |
-| `start`, `stop`, `restart` | Control a server or every server in `--project` |
-| `logs` | Read captured output with `--tail` |
+| `start`, `stop`, `restart` | Control a server or every server in `--project`; `start --wait` blocks until healthy |
+| `logs` | Captured output; `--lines`, `--since`, `--since-restart`, `--errors`, `--grep`, `--follow`, `--jsonl` |
 | `add-project`, `add-server`, `update-server`, `remove` | Manage configuration |
 | `take-over`, `adopt` | Move an external listener under Portly |
 | `port`, `kill-port` | Inspect or explicitly stop a port occupant |
@@ -76,9 +95,9 @@ An idle stop is a normal stop: no automatic restart, `lastError` explains it, an
 2. Ensure the repository's root `AGENTS.md` contains the durable Portly rule above.
 3. Register the project only if absent.
 4. Check the intended port with `portly port <port> --json`.
-5. Add it with `portly add-server --project <project> --name <name> --command '<command>' --port <port> --start --json`.
-6. Poll `portly status --json` until `running` and `healthy`.
-7. Verify the meaningful URL and inspect `portly logs <project/server> --tail 100 --json`.
+5. Add it with `portly add-server --project <project> --name <name> --command '<command>' --port <port> --json`.
+6. Start and wait with `portly start <project/server> --wait --json` (or `portly ensure --json` from the project folder).
+7. Verify the meaningful URL. On failure read `diagnosis`, then `portly logs <project/server> --errors --since-restart`.
 
 Register projects with `portly add-project --name <name> --path <absolute-path> --icon <sf-symbol> --color '<hex>' --json`.
 
@@ -94,7 +113,7 @@ Check `portly status --details` or the server’s `hostname`, `url`, `urlError`,
 
 ## Operate and diagnose
 
-Use `start`, `stop`, or `restart` with a server, or `--project <project>`. `portly stop --all --json` stops everything. Restart a running server after changing the command, port, directory or environment with `update-server`.
+Use `start`, `stop`, or `restart` with a server, or `--project <project>`; there is no bare start/restart. `portly stop --all --json` stops everything. Restart a running server after changing the command, port, directory or environment with `update-server`, then wait with `portly events --server <project/server> --until healthy`. A server that never becomes healthy fails after 120 seconds. Run `portly doctor` when servers fail for configuration reasons.
 
 For repeatable maintenance that must not restart the managed server, configure an action and run it as a supervised temporary job:
 

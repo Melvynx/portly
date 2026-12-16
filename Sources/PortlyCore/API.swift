@@ -176,11 +176,18 @@ public enum PortlyAPI {
 
     public struct LogsResponse: Codable {
         public var server: String
+        /// Plain text of `entries`, kept for older clients.
         public var lines: [String]
+        /// Nil from an app that predates structured logs.
+        public var entries: [LogEntry]?
+        /// Pass back as `after` to read only newer lines.
+        public var nextSeq: Int?
 
-        public init(server: String, lines: [String]) {
+        public init(server: String, lines: [String], entries: [LogEntry]? = nil, nextSeq: Int? = nil) {
             self.server = server
             self.lines = lines
+            self.entries = entries
+            self.nextSeq = nextSeq
         }
     }
 

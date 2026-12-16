@@ -43,11 +43,14 @@ const toc = [
 ] as const;
 
 const commands = [
-  ["status", "Active servers and problems. --details / --json when you need more."],
+  ["status", "Active servers and problems. --here, --project, --server, --problems; --details / --json when you need more."],
+  ["ensure", "Reuse or start the current folder's server, wait until healthy, print the URL. Exit 0 ready, 1 failed, 124 timeout."],
   ["temp / wait", "One-off job. temp returns an ID; wait prints logs and the real exit code (124 on timeout)."],
   ["add-project / add-server", "Long-lived work. --start launches it under the daemon."],
-  ["start / stop / restart", "One server, a project, or --all."],
-  ["logs", "Captured output. --tail N."],
+  ["start / stop / restart", "One server or a project; stop also takes --all. start --wait blocks until healthy."],
+  ["logs", "Captured output. --lines, --since 5m, --since-restart, --errors, --grep, --follow, --jsonl."],
+  ["events", "Lifecycle events. --follow, or --until healthy|failed|stopped with --timeout."],
+  ["doctor", "Read-only config check: missing folders, port conflicts, unknown commands. Each issue has a suggested fix."],
   ["take-over", "Stop the stray listener on the configured port, then start Portly's command."],
   ["port / kill-port", "Who holds a port. SIGTERM only when you ask."],
   ["forever", "systemd --user unit. enable | status | disable."],
@@ -137,7 +140,11 @@ function LinuxDocs() {
                 <code>&amp;</code>.
               </p>
               <pre className="install-shell" aria-label="Agent workflow">
-                <b>$</b> portly status{"\n"}
+                <b>$</b> portly status --here{"\n"}
+                <b>$</b> portly ensure --json{"\n"}
+                <b>$</b> portly logs app/web --errors --since-restart{"\n"}
+                <b>$</b> portly doctor{"\n"}
+                {"\n"}
                 <b>$</b> job_id="$(portly temp 'pnpm test' --path /app --timeout 30m)"{"\n"}
                 <b>$</b> portly wait "$job_id"{"\n"}
                 {"\n"}

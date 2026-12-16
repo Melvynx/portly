@@ -392,6 +392,10 @@ type ServerStatus struct {
 	IdleTimeoutSeconds  *int        `json:"idleTimeoutSeconds,omitempty"`
 	LastActivityAt      *isoTime    `json:"lastActivityAt,omitempty"`
 	IdleStoppedAt       *isoTime    `json:"idleStoppedAt,omitempty"`
+	// Diagnosis is a deterministic cause of a failed or stuck startup.
+	Diagnosis *string `json:"diagnosis,omitempty"`
+	// Problem says why status?problems=1 kept this server. Nil outside that filter.
+	Problem *string `json:"problem,omitempty"`
 }
 
 type ProjectStatus struct {
@@ -530,8 +534,12 @@ type openRequest struct {
 }
 
 type logsResponse struct {
-	Server string   `json:"server"`
-	Lines  []string `json:"lines"`
+	Server string `json:"server"`
+	// Lines is the plain text of Entries, kept for older clients.
+	Lines   []string   `json:"lines"`
+	Entries []logEntry `json:"entries"`
+	// NextSeq is the cursor to pass back as after; nil from an older daemon.
+	NextSeq *int `json:"nextSeq,omitempty"`
 }
 
 type portQueryResponse struct {

@@ -59,10 +59,30 @@ type serverRuntime struct {
 	// startupTimeoutMsg is set when the process never became healthy within
 	// defaultStartupTimeout, and cleared on the next healthy probe or spawn.
 	startupTimeoutMsg string
+
+	// events receives lifecycle events; set by supervisor.wire.
+	events *eventStore
+	// stopFollowUp is true while a stop that has a follow-up (restart) lands;
+	// eventRestartPending then makes the next start read as "restarted".
+	stopFollowUp        bool
+	eventRestartPending bool
+
+	// diagnosis is a deterministic startup cause (log signature, port drift),
+	// cleared on spawn and when the server turns healthy.
+	diagnosis *startupDiagnosis
+	// launchGen increments on every spawn so late lines or lsof results from
+	// a previous attempt cannot diagnose the new one.
+	launchGen    int
+	driftChecked bool
+	// readyAt is the first healthy probe of the current launch.
+	readyAt  time.Time
+	diagGate *diagnosticGate
+	// changeCh is closed and replaced on every notify(), to wake readiness waits.
+	changeCh chan struct{}
 }
 
 func newRuntime(cfg ServerConfig, project Project, settings PortlyConfig) *serverRuntime {
-	return &serverRuntime{
+	r := &serverRuntime{
 		id:           cfg.ID,
 		config:       cfg,
 		projectID:    project.ID,
@@ -72,7 +92,10 @@ func newRuntime(cfg ServerConfig, project Project, settings PortlyConfig) *serve
 		settings:     settings,
 		state:        StateStopped,
 		logs:         newLogStore(cfg.ID, settings.LogBufferLines, settings.LogFileMaxMB),
+		diagGate:     &diagnosticGate{},
 	}
+	r.logs.onLine = r.diagGate.observe
+	return r
 }
 
 func (r *serverRuntime) apply(cfg ServerConfig, project Project, settings PortlyConfig) {
@@ -184,6 +207,10 @@ func (r *serverRuntime) status() ServerStatus {
 	}
 	if !r.idleStoppedAt.IsZero() {
 		st.IdleStoppedAt = ptrTime(r.idleStoppedAt)
+	}
+	if r.diagnosis != nil {
+		msg := r.diagnosis.Message
+		st.Diagnosis = &msg
 	}
 	return st
 }
@@ -303,6 +330,9 @@ func (r *serverRuntime) restart() {
 func (r *serverRuntime) restartForMemory(footprint, limit uint64) {
 	msg := fmt.Sprintf("memory guard: project footprint %s exceeded %s; restarting", displayMemorySize(footprint), displayMemorySize(limit))
 	r.logs.note(msg)
+	r.mu.Lock()
+	r.emitLocked(EventMemoryRestart, fmt.Sprintf("project footprint %s exceeded %s", displayMemorySize(footprint), displayMemorySize(limit)))
+	r.mu.Unlock()
 	r.restart()
 }
 
@@ -366,12 +396,20 @@ func (r *serverRuntime) spawn() {
 	r.idleStoppedAt = time.Time{}
 	r.healthy = false
 	r.healthFails = 0
+	r.diagnosis = nil
+	r.launchGen++
+	r.driftChecked = false
+	r.readyAt = time.Time{}
+	r.diagGate.update(true, r.config.Port, r.launchGen)
 	cfg := r.config
 	dir := r.workingDirectoryLocked()
 	r.mu.Unlock()
 
 	if cfg.Port != nil {
 		if occ := occupantOf(*cfg.Port); occ != nil {
+			r.mu.Lock()
+			r.diagnosis = occupiedDiagnosis(*cfg.Port, occ.Command, occ.PID)
+			r.mu.Unlock()
 			msg := fmt.Sprintf("Port %d is already used by %s (pid %d)", *cfg.Port, occ.Command, occ.PID)
 			r.failStart(msg)
 			return
@@ -423,6 +461,7 @@ func (r *serverRuntime) consumeOutput(reader io.Reader) {
 		n, err := reader.Read(buf)
 		if n > 0 {
 			r.logs.appendBytes(buf[:n])
+			r.drainDiagnoses()
 			r.mu.Lock()
 			r.idle.recordOutput(time.Now())
 			r.mu.Unlock()
@@ -467,11 +506,13 @@ func (r *serverRuntime) waitChild(child *childProcess) {
 	if manual {
 		r.mu.Lock()
 		r.manualStop = false
+		r.stopFollowUp = then != nil
 		if timedOut {
 			r.setStateLocked(StateFailed)
 		} else {
 			r.setStateLocked(StateStopped)
 		}
+		r.stopFollowUp = false
 		r.mu.Unlock()
 		if then != nil {
 			then()
@@ -492,6 +533,7 @@ func (r *serverRuntime) waitChild(child *childProcess) {
 	}
 	if !auto {
 		r.mu.Lock()
+		r.emitLocked(EventCrashed, fmt.Sprintf("exit %d", code))
 		r.setStateLocked(StateStopped)
 		r.mu.Unlock()
 		return
@@ -501,6 +543,7 @@ func (r *serverRuntime) waitChild(child *childProcess) {
 
 func (r *serverRuntime) handleCrashRestart(reason string) {
 	r.mu.Lock()
+	r.emitLocked(EventCrashed, reason)
 	if !r.config.AutoRestart {
 		r.setStateLocked(StateStopped)
 		r.mu.Unlock()
@@ -628,6 +671,11 @@ func (r *serverRuntime) runHealth(interval time.Duration) {
 	if ok {
 		r.healthFails = 0
 		r.lastHealthyAt = time.Now()
+		if r.readyAt.IsZero() {
+			r.readyAt = r.lastHealthyAt
+		}
+		r.diagnosis = nil
+		r.diagGate.update(false, r.config.Port, r.launchGen)
 		if r.startupTimeoutMsg != "" {
 			if r.lastError != nil && *r.lastError == r.startupTimeoutMsg {
 				r.lastError = nil
@@ -645,7 +693,14 @@ func (r *serverRuntime) runHealth(interval time.Duration) {
 		// Grace period: a starting server has not bound its port yet. Past
 		// the startup timeout (for example Vite ignoring PORT), surface it as
 		// unhealthy so the regular restart policy and its budget apply.
+		if cfg.Port != nil && r.pid != nil && !r.driftChecked && startupTimedOut(r.startedAt, time.Now(), portDriftCheckAfter) {
+			r.driftChecked = true
+			go r.checkPortDrift(r.launchGen, *cfg.Port, *r.pid)
+		}
 		if startupTimedOut(r.startedAt, time.Now(), defaultStartupTimeout) {
+			if cfg.Port != nil && r.pid != nil {
+				go r.checkPortDrift(r.launchGen, *cfg.Port, *r.pid)
+			}
 			msg := startupTimeoutMessage(cfg.Port, cfg.HealthURL, defaultStartupTimeout, nil)
 			r.startupTimeoutMsg = msg
 			r.lastError = &msg
@@ -787,7 +842,9 @@ func (r *serverRuntime) setStateLocked(state ServerState) {
 	if r.state == state {
 		return
 	}
+	old := r.state
 	r.state = state
+	r.emitTransitionLocked(old, state)
 	if state == StateStopped || state == StateFailed {
 		r.healthy = false
 		r.pid = nil
@@ -802,7 +859,84 @@ func (r *serverRuntime) setStateLocked(state ServerState) {
 	r.notify()
 }
 
+// emitLocked records a lifecycle event. The event store has its own lock,
+// so this is safe with r.mu held.
+func (r *serverRuntime) emitLocked(typ, message string) {
+	if r.events != nil {
+		r.events.record(r.id, r.projectName+"/"+r.config.Name, typ, message)
+	}
+}
+
+// emitTransitionLocked reports one event per real state change, never per
+// health tick. Mirrors ServerRuntime.emitTransition in the Swift app.
+func (r *serverRuntime) emitTransitionLocked(old, state ServerState) {
+	lastError := func(fallback string) string {
+		if r.lastError != nil && *r.lastError != "" {
+			return *r.lastError
+		}
+		return fallback
+	}
+	exited := func(fallback string) string {
+		if r.lastExitCode != nil {
+			return fmt.Sprintf("exited (%d)", *r.lastExitCode)
+		}
+		return fallback
+	}
+	switch state {
+	case StateStarting:
+		if old == StateRestarting || r.eventRestartPending {
+			msg := r.config.Command
+			if r.restartCount > 0 {
+				msg = fmt.Sprintf("restart %d/%d: %s", r.restartCount, r.settings.MaxRestartAttempts, r.config.Command)
+			}
+			r.emitLocked(EventRestarted, msg)
+		} else {
+			r.emitLocked(EventStarted, r.config.Command)
+		}
+		r.eventRestartPending = false
+	case StateRunning:
+		msg := "healthy"
+		if r.config.Port != nil {
+			msg = fmt.Sprintf("healthy at http://localhost:%d", *r.config.Port)
+		}
+		r.emitLocked(EventHealthy, msg)
+	case StateUnhealthy:
+		if old == StateStarting && r.startupTimeoutMsg != "" {
+			r.emitLocked(EventStartupTimeout, r.startupTimeoutMsg)
+		} else {
+			r.emitLocked(EventUnhealthy, lastError("health check failing"))
+		}
+	case StateRestarting:
+		// handleCrashRestart already reported the crash and its reason.
+	case StateStopped:
+		switch {
+		case r.stopFollowUp:
+			r.eventRestartPending = true
+		case r.timeoutSeconds != nil && r.lastExitCode != nil && *r.lastExitCode == 0 && !r.stoppedByUser:
+			r.emitLocked(EventTempSucceeded, "exited 0")
+		case !r.idleStoppedAt.IsZero():
+			r.emitLocked(EventIdleStopped, lastError("stopped while idle"))
+		default:
+			r.emitLocked(EventStopped, exited("stopped"))
+		}
+	case StateFailed:
+		r.eventRestartPending = false
+		msg := lastError(exited("failed"))
+		switch {
+		case r.timeoutSeconds != nil && r.timedOut:
+			r.emitLocked(EventTempTimedOut, msg)
+		case r.timeoutSeconds != nil:
+			r.emitLocked(EventTempFailed, msg)
+		default:
+			r.emitLocked(EventFailed, msg)
+		}
+	}
+}
+
+func (r *serverRuntime) logQuery(q logQuery) ([]logEntry, int) { return r.logs.query(q) }
+
 func (r *serverRuntime) notify() {
+	r.broadcastLocked()
 	if r.onChange != nil {
 		go r.onChange()
 	}

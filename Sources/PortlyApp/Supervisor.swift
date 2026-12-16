@@ -133,6 +133,7 @@ final class Supervisor: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 if !temporary, runtime?.config.hostname != nil { self.syncLocalURLs() }
+                if let runtime { EventCenter.shared.observeDiagnosis(of: runtime) }
                 self.bump()
                 if temporary, runtime?.isRunning == false {
                     self.scheduleTemporaryCleanup(runtimeID: runtime?.id)

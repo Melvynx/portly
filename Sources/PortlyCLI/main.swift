@@ -197,6 +197,7 @@ struct Portly: ParsableCommand {
             Status.self, Start.self, Stop.self, Restart.self, Action.self, Logs.self,
             Temp.self, Wait.self, AddProject.self, AddServer.self, UpdateServer.self,
             MemoryLimit.self, IdleTimeoutCommand.self, Remove.self, TakeOver.self, Port.self, KillPort.self, Open.self, Quit.self, Forever.self, Config.self,
+            DoctorCommand.self, Ensure.self, Events.self,
         ],
         defaultSubcommand: Status.self
     )
@@ -217,14 +218,76 @@ struct Status: ParsableCommand {
     @Flag(name: .long, help: "Show every configured server, IDs, uptime, and resource metrics.")
     var details = false
 
+    @Flag(name: .long, help: "Only the project(s) containing the current directory.")
+    var here = false
+
+    @Option(name: .long, help: "Only this project.")
+    var project: String?
+
+    @Flag(name: .long, help: "Only servers that failed, are unhealthy, crash-loop, start slowly, or lost their directory.")
+    var problems = false
+
+    @Option(name: .long, help: "Only this server (name, id, or project/server).")
+    var server: String?
+
     func run() throws {
+        var params: [String] = []
+        if here { params.append("path=\(queryEscape(FileManager.default.currentDirectoryPath))") }
+        if let project { params.append("project=\(queryEscape(project))") }
+        if problems { params.append("problems=1") }
+        if let server { params.append("server=\(queryEscape(server))") }
+        let path = params.isEmpty ? "status" : "status?" + params.joined(separator: "&")
         do {
-            let status = try client(options).get("status", as: PortlyStatus.self)
-            emit(status, json: options.json) { details ? renderDetailed($0) : renderCompact($0) }
+            let status = try client(options).get(path, as: PortlyStatus.self)
+            emit(status, json: options.json) { status in
+                if problems { return renderProblems(status) }
+                if here, status.projects.isEmpty, status.temporaryServers.isEmpty {
+                    return "No Portly project contains \(FileManager.default.currentDirectoryPath)."
+                }
+                return details ? renderDetailed(status) : renderCompact(status)
+            }
         } catch {
             fail(error.localizedDescription)
         }
     }
+}
+
+/// Percent-encodes a query value, including the `&`, `=`, `+`, `#` and `?`
+/// that `.urlQueryAllowed` lets through.
+func queryEscape(_ value: String) -> String {
+    var allowed = CharacterSet.urlQueryAllowed
+    allowed.remove(charactersIn: "&=+#?")
+    return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+}
+
+func renderProblems(_ status: PortlyStatus) -> String {
+    let servers = namedServers(in: status)
+    guard !servers.isEmpty else { return "No problems." }
+    var out = ["\(servers.count) problem\(servers.count == 1 ? "" : "s")", ""]
+    for item in servers {
+        let port = item.status.port.map { ":\($0)" } ?? "no port"
+        out.append("\(item.status.stateGlyph) \(item.name)  \(port)  \(item.status.problem ?? item.status.state.rawValue)")
+        if let diagnosis = item.status.diagnosis, !diagnosis.isEmpty {
+            out.append("    diagnosis: \(diagnosis)")
+        }
+    }
+    out.append("")
+    out.append("Next: portly logs <project/server> --errors")
+    return out.joined(separator: "\n")
+}
+
+/// One JSON object per line, for --jsonl streams.
+func compactJSON<T: Encodable>(_ value: T) -> String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    encoder.dateEncodingStrategy = .iso8601
+    return String(decoding: (try? encoder.encode(value)) ?? Data(), as: UTF8.self)
+}
+
+/// Flushes after every line so a pipe sees follow output immediately.
+func printFlushed(_ line: String) {
+    print(line)
+    fflush(stdout)
 }
 
 // MARK: - Lifecycle
@@ -248,13 +311,28 @@ private func runAction(_ path: String, _ target: TargetOptions, _ options: Globa
 }
 
 struct Start: ParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Start a server, or a whole project.")
+    static let configuration = CommandConfiguration(
+        abstract: "Start a server, or a whole project.",
+        discussion: "With --wait, block until the server is healthy and print its URL. Exit codes: 0 ready, 1 failed, 124 timeout."
+    )
     @OptionGroup var target: TargetOptions
     @OptionGroup var options: GlobalOptions
+
+    @Flag(name: .long, help: "Wait until the server is healthy, failed, or --timeout passed.")
+    var wait = false
+
+    @Option(name: .long, help: "Seconds to wait with --wait.")
+    var timeout = PortlyAPI.defaultReadinessTimeoutSeconds
 
     func run() throws {
         guard target.server != nil || target.project != nil else {
             fail("Pass a server name, or --project <name>.")
+        }
+        if wait {
+            guard let server = target.server, target.project == nil else {
+                fail("--wait needs one server, not --project.")
+            }
+            startAndWait(server: server, timeout: timeout, options: options)
         }
         runAction("start", target, options)
     }
@@ -327,24 +405,211 @@ struct Action: ParsableCommand {
 // MARK: - Logs
 
 struct Logs: ParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Print the recent output of a server.")
+    static let configuration = CommandConfiguration(
+        abstract: "Print the recent output of a server.",
+        discussion: """
+        Filters combine: --since 5m --errors --grep db. --errors keeps error lines \
+        (error, exception, ERR!, Traceback, panic, failed, ✖, ⨯) with their stack frames \
+        and 2 lines of context. --follow keeps printing new lines until Ctrl-C. \
+        --jsonl prints one {seq, time, text} object per line.
+        """
+    )
 
     @Argument(help: "Server name or id.")
     var server: String
 
-    @Option(name: .shortAndLong, help: "Number of lines to show.")
-    var tail: Int = 200
+    @Option(name: [.customShort("n"), .customLong("lines"), .customShort("t"), .customLong("tail")], help: "Number of lines to show (default 200).")
+    var lines: Int?
+
+    @Option(name: .long, help: "Only lines newer than a duration such as 30s, 5m or 2h.")
+    var since: String?
+
+    @Flag(name: .customLong("since-restart"), help: "Only lines since the last start or restart.")
+    var sinceRestart = false
+
+    @Flag(name: .long, help: "Only error lines, with stack frames and 2 lines of context.")
+    var errors = false
+
+    @Option(name: .long, help: "Only lines containing this text (case-insensitive).")
+    var grep: String?
+
+    @Flag(name: [.customShort("f"), .long], help: "Keep printing new lines until Ctrl-C.")
+    var follow = false
+
+    @Flag(name: .long, help: "One JSON object per line.")
+    var jsonl = false
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
-        let escaped = server.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? server
+        var filters = ["server=\(queryEscape(server))"]
+        if let since {
+            guard let seconds = TemporaryTimeout.parse(since) else {
+                fail("Bad --since '\(since)'. Use 30s, 5m, 2h, or seconds")
+            }
+            filters.append("since=\(Int(Date().timeIntervalSince1970) - seconds)")
+        }
+        if sinceRestart { filters.append("sinceRestart=1") }
+        if errors { filters.append("errors=1") }
+        if let grep, !grep.isEmpty { filters.append("grep=\(queryEscape(grep))") }
+        let streaming = jsonl || (follow && options.json)
+
+        func show(_ response: PortlyAPI.LogsResponse) {
+            if let entries = response.entries {
+                entries.forEach { printFlushed(streaming ? compactJSON($0) : $0.text) }
+            } else {
+                response.lines.forEach { printFlushed($0) }
+            }
+        }
+
         do {
-            let response = try client(options).get("logs?server=\(escaped)&tail=\(tail)", as: PortlyAPI.LogsResponse.self)
-            emit(response, json: options.json) { $0.lines.joined(separator: "\n") }
+            var first = filters
+            if let lines { first.append("lines=\(lines)") }
+            let response = try client(options).get("logs?" + first.joined(separator: "&"), as: PortlyAPI.LogsResponse.self)
+            if options.json, !streaming {
+                emit(response, json: true) { _ in "" }
+            } else {
+                show(response)
+            }
+            guard follow else { return }
+            guard var cursor = response.nextSeq else {
+                fail("This Portly version cannot follow logs. Update Portly.app.")
+            }
+            while true {
+                Thread.sleep(forTimeInterval: 0.5)
+                let next = try client(options).get(
+                    "logs?" + (filters + ["after=\(cursor)"]).joined(separator: "&"),
+                    as: PortlyAPI.LogsResponse.self
+                )
+                show(next)
+                cursor = next.nextSeq ?? cursor
+            }
         } catch {
             fail(error.localizedDescription)
         }
+    }
+}
+
+// MARK: - Events
+
+struct Events: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Show server lifecycle events, follow them, or wait for a state.",
+        discussion: """
+        Types: started, healthy, unhealthy, crashed, restarted, stopped, failed, idleStopped, \
+        memoryRestart, startupTimeout, diagnosis, tempSucceeded, tempFailed, tempTimedOut. \
+        --until exits 0 once the server is in that state (at once if it already is), \
+        1 if it fails instead, and 124 at --timeout (default 5m).
+        """
+    )
+
+    @Option(name: .long, help: "Only this server (name, id, or project/server).")
+    var server: String?
+
+    @Flag(name: [.customShort("f"), .long], help: "Keep printing new events until Ctrl-C.")
+    var follow = false
+
+    @Option(name: .long, help: "Wait until the server is healthy, failed, or stopped. Needs --server.")
+    var until: String?
+
+    @Option(name: .long, help: "Give up after this long (seconds or 30s, 5m). Default 5m with --until.")
+    var timeout: String?
+
+    @Flag(name: .long, help: "One JSON object per line.")
+    var jsonl = false
+
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        var target: EventUntil?
+        if let until {
+            guard let parsed = EventUntil(rawValue: until.lowercased()) else {
+                fail("Bad --until '\(until)'. Use healthy, failed, or stopped")
+            }
+            guard server != nil else { fail("--until needs --server <project/server>") }
+            target = parsed
+        }
+        var deadline: Date?
+        if let timeout {
+            guard let seconds = TemporaryTimeout.parse(timeout) else {
+                fail("Bad --timeout '\(timeout)'. Use seconds, 30s, 5m, or 2h")
+            }
+            deadline = Date().addingTimeInterval(TimeInterval(seconds))
+        } else if target != nil {
+            deadline = Date().addingTimeInterval(300)
+        }
+        let streaming = jsonl || options.json
+        let filter = server.map { "&server=\(queryEscape($0))" } ?? ""
+        let api = client(options)
+
+        func show(_ event: PortlyEvent) {
+            printFlushed(streaming ? compactJSON(event) : Events.humanLine(event))
+        }
+
+        do {
+            // Cursor first, then the current state: nothing slips in between.
+            let history = try api.get("events?after=0\(filter)", as: EventsResponse.self)
+            var cursor = history.nextSeq
+
+            if let target, let server {
+                let status = try api.get("status?server=\(queryEscape(server))", as: PortlyStatus.self)
+                let current = (status.projects.flatMap(\.servers) + status.temporaryServers).first
+                if let current, let outcome = target.evaluate(current) {
+                    Events.finish(outcome, server: "\(current.projectName)/\(current.name)", detail: current.lastError)
+                }
+            } else if !follow {
+                if options.json, !jsonl {
+                    emit(history, json: true) { _ in "" }
+                } else {
+                    history.events.forEach(show)
+                }
+                return
+            } else {
+                history.events.suffix(20).forEach(show)
+            }
+
+            while true {
+                var wait = 10
+                if let deadline {
+                    let remaining = deadline.timeIntervalSinceNow
+                    if remaining <= 0 {
+                        FileHandle.standardError.write(Data("Timed out waiting for \(target?.rawValue ?? "events")\n".utf8))
+                        Darwin.exit(124)
+                    }
+                    wait = max(1, min(wait, Int(remaining.rounded(.up))))
+                }
+                let page = try api.get("events?after=\(cursor)&wait=\(wait)\(filter)", as: EventsResponse.self)
+                for event in page.events {
+                    show(event)
+                    if let target, let outcome = target.evaluate(event.type) {
+                        Events.finish(outcome, server: event.server, detail: event.message)
+                    }
+                }
+                cursor = page.nextSeq
+            }
+        } catch {
+            fail(error.localizedDescription)
+        }
+    }
+
+    static func finish(_ outcome: EventUntil.Outcome, server: String, detail: String?) -> Never {
+        switch outcome {
+        case .reached:
+            Darwin.exit(0)
+        case .failed(let reason):
+            let suffix = detail.map { ": \($0)" } ?? ""
+            fail("\(server) \(reason)\(suffix)")
+        }
+    }
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    static func humanLine(_ event: PortlyEvent) -> String {
+        "\(timeFormatter.string(from: event.time))  \(event.server)  \(event.type.rawValue)  \(event.message)"
     }
 }
 

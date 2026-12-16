@@ -34,6 +34,7 @@ type supervisor struct {
 	restarts     map[string]memoryRestart
 	apiPort      int
 	quit         chan struct{}
+	events       *eventStore
 }
 
 func newSupervisor(store *configStore, apiPort int) *supervisor {
@@ -44,6 +45,7 @@ func newSupervisor(store *configStore, apiPort int) *supervisor {
 		restarts: map[string]memoryRestart{},
 		apiPort:  apiPort,
 		quit:     make(chan struct{}),
+		events:   newEventStore(defaultEventCapacity),
 	}
 	s.syncRuntimes()
 	store.onChange = func(PortlyConfig) {
@@ -91,9 +93,17 @@ func (s *supervisor) syncRuntimes() {
 }
 
 func (s *supervisor) wire(rt *serverRuntime, temporary bool) {
-	rt.onChange = func() {}
+	rt.mu.Lock()
+	rt.events = s.events
+	rt.mu.Unlock()
+	observe := func() {
+		st := rt.status()
+		s.events.observeDiagnosis(rt.id, st.ProjectName+"/"+st.Name, st.Diagnosis)
+	}
+	rt.onChange = observe
 	if temporary {
 		rt.onChange = func() {
+			observe()
 			if !rt.isRunning() {
 				s.scheduleTemporaryCleanup(rt.id)
 			}

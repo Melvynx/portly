@@ -72,6 +72,19 @@ final class ControlServer {
     }
 
     private func respond(to request: HTTPRequest, on connection: NWConnection) {
+        if request.method == "GET", request.path == "/events" {
+            respondToEvents(request, on: connection)
+            return
+        }
+        if request.method == "GET", request.path == "/doctor" {
+            respondToDoctor(request, on: connection)
+            return
+        }
+        // Long-polls: they answer later, without holding the main thread.
+        if ReadinessRoutes.handles(request) {
+            ReadinessRoutes.respond(to: request, on: connection, supervisor: supervisor, port: port)
+            return
+        }
         DispatchQueue.main.async {
             let (status, body): (Int, Data)
             if let rejection = ControlRequestGuard.validate(
@@ -96,6 +109,121 @@ final class ControlServer {
         }
     }
 
+    /// `GET /doctor`: snapshots state on the main thread, then runs lsof and the
+    /// login shell off it, so a slow probe never freezes the app.
+    private func respondToDoctor(_ request: HTTPRequest, on connection: NWConnection) {
+        func send(_ status: Int, _ body: Data) {
+            var head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Error")\r\n"
+            head += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            var payload = Data(head.utf8)
+            payload.append(body)
+            connection.send(content: payload, completion: .contentProcessed { _ in connection.cancel() })
+        }
+        if let rejection = ControlRequestGuard.validate(
+            method: request.method, headers: request.headers, bodyLength: request.body.count, port: port
+        ) {
+            send(rejection.status, (try? fail(rejection.message)) ?? Data())
+            return
+        }
+        DispatchQueue.main.async {
+            let snapshot = Doctor.snapshot(of: self.supervisor)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let report = Doctor.run(config: snapshot.config, facts: Doctor.gatherFacts(snapshot))
+                send(200, (try? self.ok(report)) ?? Data())
+            }
+        }
+    }
+
+    /// `GET /events?after=&server=&wait=`: a long-poll. The reply is held in
+    /// EventCenter without blocking the main thread or this connection queue,
+    /// so other requests keep being served while it waits.
+    private func respondToEvents(_ request: HTTPRequest, on connection: NWConnection) {
+        func send(_ status: Int, _ body: Data) {
+            var head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Error")\r\n"
+            head += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            var payload = Data(head.utf8)
+            payload.append(body)
+            connection.send(content: payload, completion: .contentProcessed { _ in connection.cancel() })
+        }
+        if let rejection = ControlRequestGuard.validate(
+            method: request.method, headers: request.headers, bodyLength: request.body.count, port: port
+        ) {
+            send(rejection.status, (try? fail(rejection.message)) ?? Data())
+            return
+        }
+        DispatchQueue.main.async {
+            let after = Int(request.query["after"] ?? "") ?? 0
+            let wait = max(0, min(Int(request.query["wait"] ?? "") ?? 0, EventRing.maximumWaitSeconds))
+            var serverID: String?
+            if let query = request.query["server"], !query.isEmpty {
+                do {
+                    guard let runtime = try self.supervisor.resolveServer(query) else {
+                        send(404, (try? self.fail("No server matching '\(query)'")) ?? Data())
+                        return
+                    }
+                    serverID = runtime.id
+                } catch {
+                    send(400, (try? self.fail(error.localizedDescription)) ?? Data())
+                    return
+                }
+            }
+            EventCenter.shared.wait(after: after, serverID: serverID, seconds: wait) { response in
+                send(200, (try? self.ok(response)) ?? Data())
+            }
+        }
+    }
+
+    struct QueryError: Error { let message: String }
+
+    /// `GET /status` filters: path (here), project, problems, server.
+    private func statusFilter(_ query: [String: String]) throws -> Result<StatusFilter, QueryError> {
+        var filter = StatusFilter()
+        if let path = query["path"], !path.isEmpty { filter.path = path }
+        if let name = query["project"], !name.isEmpty {
+            guard let project = supervisor.resolveProject(name) else {
+                return .failure(QueryError(message: "No project matching '\(name)'"))
+            }
+            filter.projectID = project.id
+        }
+        if let name = query["server"], !name.isEmpty {
+            guard let runtime = try supervisor.resolveServer(name) else {
+                return .failure(QueryError(message: "No server matching '\(name)'"))
+            }
+            filter.serverID = runtime.id
+        }
+        filter.problems = Self.flag(query["problems"])
+        return .success(filter)
+    }
+
+    static func flag(_ raw: String?) -> Bool {
+        guard let raw = raw?.lowercased() else { return false }
+        return ["1", "true", "yes", ""].contains(raw)
+    }
+
+    /// `GET /logs` parameters. `tail` is the pre-0.x name of `lines`.
+    static func logQuery(_ query: [String: String]) -> Result<LogQuery, QueryError> {
+        var result = LogQuery()
+        if let raw = query["after"], !raw.isEmpty {
+            guard let after = Int(raw), after >= 0 else { return .failure(QueryError(message: "Bad after '\(raw)'")) }
+            result.after = after
+            result.lines = LogQuery.maximumLines
+        }
+        if let raw = query["lines"] ?? query["tail"], !raw.isEmpty {
+            guard let lines = Int(raw), lines > 0 else { return .failure(QueryError(message: "Bad lines '\(raw)'")) }
+            result.lines = lines
+        }
+        if let raw = query["since"], !raw.isEmpty {
+            guard let seconds = Double(raw) else {
+                return .failure(QueryError(message: "Bad since '\(raw)': expected unix seconds"))
+            }
+            result.since = Date(timeIntervalSince1970: seconds)
+        }
+        result.sinceRestart = query["sinceRestart"].map { flag($0) } ?? false
+        result.errors = query["errors"].map { flag($0) } ?? false
+        if let grep = query["grep"], !grep.isEmpty { result.grep = grep }
+        return .success(result)
+    }
+
     // MARK: - Routing
 
     /// Routes on the main queue, then turns any config save that failed during
@@ -115,7 +243,12 @@ final class ControlServer {
                 return (200, try ok(["pong": portlyVersion]))
 
             case ("GET", "/status"):
-                return (200, try ok(supervisor.status))
+                let filter: StatusFilter
+                switch try statusFilter(request.query) {
+                case .success(let parsed): filter = parsed
+                case .failure(let error): return (404, try fail(error.message))
+                }
+                return (200, try ok(filter.apply(to: supervisor.status)))
 
             case ("GET", "/config"):
                 return (200, try ok(supervisor.settings))
@@ -126,11 +259,21 @@ final class ControlServer {
 
             case ("GET", "/logs"):
                 let query = request.query["server"] ?? ""
-                let tail = Int(request.query["tail"] ?? "200") ?? 200
                 guard let runtime = try supervisor.resolveServer(query) else {
                     return (404, try fail("No server matching '\(query)'"))
                 }
-                return (200, try ok(PortlyAPI.LogsResponse(server: runtime.config.name, lines: runtime.logTail(tail))))
+                let logQuery: LogQuery
+                switch Self.logQuery(request.query) {
+                case .success(let parsed): logQuery = parsed
+                case .failure(let error): return (400, try fail(error.message))
+                }
+                let result = runtime.logQuery(logQuery)
+                return (200, try ok(PortlyAPI.LogsResponse(
+                    server: runtime.config.name,
+                    lines: result.entries.map(\.text),
+                    entries: result.entries,
+                    nextSeq: result.nextSeq
+                )))
 
             case ("GET", "/temporary/status"):
                 let id = request.query["id"] ?? ""

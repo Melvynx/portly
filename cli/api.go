@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -35,6 +36,10 @@ func startAPI(sup *supervisor, port int) (*apiServer, error) {
 	mux.HandleFunc("/logs", srv.get(srv.logs))
 	mux.HandleFunc("/temporary/status", srv.get(srv.temporaryStatus))
 	mux.HandleFunc("/ports", srv.get(srv.ports))
+	mux.HandleFunc("/events", srv.get(srv.eventsHandler))
+	mux.HandleFunc("/wait", srv.get(srv.wait))
+	mux.HandleFunc("/ensure", srv.post(srv.ensure))
+	mux.HandleFunc("/doctor", srv.get(srv.doctor))
 	mux.HandleFunc("/start", srv.post(srv.start))
 	mux.HandleFunc("/stop", srv.post(srv.stop))
 	mux.HandleFunc("/restart", srv.post(srv.restart))
@@ -132,8 +137,99 @@ func (s *apiServer) ping(w http.ResponseWriter, _ *http.Request) {
 	writeOK(w, map[string]string{"pong": portlyVersion})
 }
 
-func (s *apiServer) status(w http.ResponseWriter, _ *http.Request) {
-	writeOK(w, s.sup.status())
+func (s *apiServer) status(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filter := statusFilter{Path: q.Get("path"), Problems: queryFlag(q, "problems")}
+	if name := q.Get("project"); name != "" {
+		project := s.sup.resolveProject(name)
+		if project == nil {
+			writeFail(w, http.StatusNotFound, "No project matching '"+name+"'")
+			return
+		}
+		filter.ProjectID = project.ID
+	}
+	if name := q.Get("server"); name != "" {
+		rt, err := s.sup.resolveRuntime(name)
+		if err != nil {
+			writeFail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if rt == nil {
+			writeFail(w, http.StatusNotFound, "No server matching '"+name+"'")
+			return
+		}
+		filter.ServerID = rt.id
+	}
+	writeOK(w, filter.apply(s.sup.status(), time.Now(), dirExists))
+}
+
+// queryFlag is true for ?name, ?name=1, ?name=true and ?name=yes.
+func queryFlag(q url.Values, name string) bool {
+	if !q.Has(name) {
+		return false
+	}
+	switch strings.ToLower(q.Get(name)) {
+	case "", "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
+// parseLogQuery reads GET /logs parameters. tail is the older name of lines.
+func parseLogQuery(q url.Values) (logQuery, error) {
+	lq := newLogQuery()
+	if raw := q.Get("after"); raw != "" {
+		after, err := strconv.Atoi(raw)
+		if err != nil || after < 0 {
+			return lq, fmt.Errorf("Bad after '%s'", raw)
+		}
+		lq.After = after
+		lq.Lines = maximumLogLines
+	}
+	raw := q.Get("lines")
+	if raw == "" {
+		raw = q.Get("tail")
+	}
+	if raw != "" {
+		lines, err := strconv.Atoi(raw)
+		if err != nil || lines <= 0 {
+			return lq, fmt.Errorf("Bad lines '%s'", raw)
+		}
+		lq.Lines = lines
+	}
+	if raw := q.Get("since"); raw != "" {
+		seconds, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return lq, fmt.Errorf("Bad since '%s': expected unix seconds", raw)
+		}
+		lq.Since = time.Unix(0, int64(seconds*float64(time.Second)))
+	}
+	lq.SinceRestart = queryFlag(q, "sinceRestart")
+	lq.Errors = queryFlag(q, "errors")
+	lq.Grep = q.Get("grep")
+	return lq, nil
+}
+
+// eventsHandler is GET /events?after=&server=&wait=, a long-poll. Each
+// connection has its own goroutine, so a held request never blocks others.
+func (s *apiServer) eventsHandler(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	after, _ := strconv.Atoi(q.Get("after"))
+	waitSeconds, _ := strconv.Atoi(q.Get("wait"))
+	serverID := ""
+	if name := q.Get("server"); name != "" {
+		rt, err := s.sup.resolveRuntime(name)
+		if err != nil {
+			writeFail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if rt == nil {
+			writeFail(w, http.StatusNotFound, "No server matching '"+name+"'")
+			return
+		}
+		serverID = rt.id
+	}
+	writeOK(w, s.sup.events.wait(max(0, after), serverID, time.Duration(max(0, waitSeconds))*time.Second, r.Context().Done()))
 }
 
 func (s *apiServer) config(w http.ResponseWriter, _ *http.Request) {
@@ -142,9 +238,10 @@ func (s *apiServer) config(w http.ResponseWriter, _ *http.Request) {
 
 func (s *apiServer) logs(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query().Get("server")
-	tail, _ := strconv.Atoi(r.URL.Query().Get("tail"))
-	if tail == 0 {
-		tail = 200
+	lq, err := parseLogQuery(r.URL.Query())
+	if err != nil {
+		writeFail(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	rt, resolveErr := s.sup.resolveRuntime(query)
 	if resolveErr != nil {
@@ -155,7 +252,15 @@ func (s *apiServer) logs(w http.ResponseWriter, r *http.Request) {
 		writeFail(w, http.StatusNotFound, "No server matching '"+query+"'")
 		return
 	}
-	writeOK(w, logsResponse{Server: rt.config.Name, Lines: rt.logTail(tail)})
+	entries, nextSeq := rt.logQuery(lq)
+	if entries == nil {
+		entries = []logEntry{}
+	}
+	lines := make([]string, len(entries))
+	for i, e := range entries {
+		lines[i] = e.Text
+	}
+	writeOK(w, logsResponse{Server: rt.config.Name, Lines: lines, Entries: entries, NextSeq: &nextSeq})
 }
 
 func (s *apiServer) temporaryStatus(w http.ResponseWriter, r *http.Request) {

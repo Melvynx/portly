@@ -13,10 +13,14 @@ type logStore struct {
 	serverID     string
 	maxLines     int
 	maxBytes     int
-	lines        []string
+	entries      []logEntry
+	lastSeq      int
 	partial      []byte
 	bytesWritten int
 	file         *os.File
+	// onLine is called with every sanitized line while mu is held: it must
+	// not take the runtime lock (diagnosticGate.observe only takes a leaf lock).
+	onLine func(string)
 }
 
 func newLogStore(serverID string, maxLines, maxMB int) *logStore {
@@ -26,6 +30,7 @@ func newLogStore(serverID string, maxLines, maxMB int) *logStore {
 		maxBytes: max(1, maxMB) * 1_000_000,
 	}
 	s.openFile()
+	s.loadHistory()
 	return s
 }
 
@@ -62,11 +67,20 @@ func (s *logStore) ingest(chunk string) {
 }
 
 func (s *logStore) emit(line string) {
-	s.lines = append(s.lines, line)
-	if len(s.lines) > s.maxLines {
-		s.lines = append([]string{}, s.lines[len(s.lines)-s.maxLines:]...)
+	s.lastSeq++
+	entry := logEntry{Seq: s.lastSeq, Time: isoTime{time.Now()}, Text: line}
+	s.entries = append(s.entries, entry)
+	s.trimLocked()
+	s.writeToFile(entry)
+	if s.onLine != nil {
+		s.onLine(line)
 	}
-	s.writeToFile(line)
+}
+
+func (s *logStore) trimLocked() {
+	if len(s.entries) > s.maxLines {
+		s.entries = append([]logEntry(nil), s.entries[len(s.entries)-s.maxLines:]...)
+	}
 }
 
 func (s *logStore) tail(count int) []string {
@@ -75,11 +89,86 @@ func (s *logStore) tail(count int) []string {
 	if count < 1 {
 		count = 1
 	}
-	if count > len(s.lines) {
-		count = len(s.lines)
+	if count > len(s.entries) {
+		count = len(s.entries)
 	}
-	out := make([]string, count)
-	copy(out, s.lines[len(s.lines)-count:])
+	out := make([]string, 0, count)
+	for _, e := range s.entries[len(s.entries)-count:] {
+		out = append(out, e.Text)
+	}
+	return out
+}
+
+// query returns filtered entries and the cursor to pass as after next time.
+func (s *logStore) query(q logQuery) ([]logEntry, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return applyLogFilter(s.entries, q)
+}
+
+// loadHistory reloads the newest lines of the log files, so `portly logs`
+// keeps its history across a daemon restart.
+func (s *logStore) loadHistory() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := logFile(s.serverID)
+	loaded := readLogTail(path, s.maxLines)
+	if len(loaded) < s.maxLines {
+		previous := strings.TrimSuffix(path, ".log") + ".1.log"
+		loaded = append(readLogTail(previous, s.maxLines-len(loaded)), loaded...)
+	}
+	if len(loaded) == 0 {
+		return
+	}
+	live := s.entries
+	s.entries = nil
+	s.lastSeq = 0
+	for _, e := range append(loaded, live...) {
+		s.lastSeq++
+		e.Seq = s.lastSeq
+		s.entries = append(s.entries, e)
+	}
+	s.trimLocked()
+}
+
+// readLogTail returns up to maxLines trailing lines of a log file with their
+// timestamps. Seq numbers are assigned by the caller.
+func readLogTail(path string, maxLines int) []logEntry {
+	if maxLines <= 0 {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return nil
+	}
+	// Generous per-line budget, capped so a huge log never stalls startup.
+	budget := int64(min(maxLines*512, 16_000_000))
+	offset := int64(0)
+	if info.Size() > budget {
+		offset = info.Size() - budget
+	}
+	buf := make([]byte, info.Size()-offset)
+	n, _ := f.ReadAt(buf, offset)
+	lines := strings.Split(string(buf[:n]), "\n")
+	if offset > 0 && len(lines) > 0 {
+		lines = lines[1:]
+	}
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	out := make([]logEntry, 0, len(lines))
+	for _, line := range lines {
+		t, text := parseFileLine(line, info.ModTime())
+		out = append(out, logEntry{Time: isoTime{t}, Text: text})
+	}
 	return out
 }
 
@@ -88,9 +177,7 @@ func (s *logStore) updateLimits(maxLines, maxMB int) {
 	defer s.mu.Unlock()
 	s.maxLines = max(100, maxLines)
 	s.maxBytes = max(1, maxMB) * 1_000_000
-	if len(s.lines) > s.maxLines {
-		s.lines = append([]string{}, s.lines[len(s.lines)-s.maxLines:]...)
-	}
+	s.trimLocked()
 }
 
 func (s *logStore) openFile() {
@@ -107,12 +194,11 @@ func (s *logStore) openFile() {
 	s.file = f
 }
 
-func (s *logStore) writeToFile(line string) {
+func (s *logStore) writeToFile(entry logEntry) {
 	if s.file == nil {
 		return
 	}
-	stamped := time.Now().Format("15:04:05") + " " + line + "\n"
-	n, err := s.file.WriteString(stamped)
+	n, err := s.file.WriteString(formatFileLine(entry.Text, entry.Time.Time))
 	if err == nil {
 		s.bytesWritten += n
 	}
